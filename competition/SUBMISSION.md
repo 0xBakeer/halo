@@ -5,41 +5,38 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `opt-nemotron`
+- Model: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`
+- Category (optimization tracks): `sft-step-time`
+- Reference row (optimization tracks): `nemotron-3.5-lightning-sft-ep8`
+- Best-use tracks: `modal`, `lovable`
+- Team lead: `@0xBakeer`
+- Branch of the public fork that holds the final code: `work`
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+In Halo 1.3.0, Nemotron-H's 23 Mamba-2 layers (58.0% of forward+backward step time on Nemotron 3.5 Lightning and 64.8% on Super VL) run through an eager FP32 PyTorch `torch.einsum` chunk scan (`halo/models/families/nemotron_h.py`) that materializes multi-gigabyte 5D intermediates and runs on SIMT FP32 rather than Tensor Cores, followed by an unfused per-group gated RMSNorm (`NemotronHRMSNormGated`). This submission adds original pure-Triton forward and backward kernels (`halo/kernels/mamba2_ssd.py` and `halo/kernels/rms_norm_gated.py`) keeping discretization, cumulative decay, `seq_idx` document isolation, and inter-chunk state passing in exact FP32 SRAM while running intra/inter-chunk contractions on Tensor Cores, pre-warmed at model load via `halo/models/kernel_warmups.py`.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Pending official `compare.py run nemotron-3.5-lightning-sft-ep8` measurements.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+# Pending full compare.py run measurement
 ```
-
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing (original pure-Triton kernels; exact algorithmic credit and references to be listed upon completion).
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Pending full verification across all 12 reference points and packed-document GPU tests.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: `@0xBakeer`, 2026-12-02
