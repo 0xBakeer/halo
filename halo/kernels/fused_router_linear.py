@@ -100,18 +100,17 @@ def _scatter_router_grad_kernel(
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.arange(0, BLOCK_N).to(tl.int64)
     col_mask = cols < N
-    zeros = tl.zeros((BLOCK_N,), dtype=out_ptr.dtype.element_ty)
     for r in tl.static_range(ROWS):
         row = row0 + r
         if row < M:
-            out_base = out_ptr + row * N
-            tl.store(out_base + cols, zeros, mask=col_mask)
             g_base = grad_sel_ptr + row * stride_gm
             i_base = idx_ptr + row * stride_im
+            row_vals = tl.zeros((BLOCK_N,), dtype=tl.float32)
             for k in tl.static_range(K_TOP):
                 e = tl.load(i_base + k).to(tl.int64)
-                g = tl.load(g_base + k).to(out_ptr.dtype.element_ty)
-                tl.store(out_base + e, g)
+                g = tl.load(g_base + k).to(tl.float32)
+                row_vals += tl.where(cols == e, g, 0.0)
+            tl.store(out_ptr + row * N + cols, row_vals.to(out_ptr.dtype.element_ty), mask=col_mask)
 
 
 class _FusedBF16LinearFP32Out(torch.autograd.Function):
