@@ -176,17 +176,7 @@ def _ssd_chunk_cumsum_fwd_kernel(
     tl.store(dA_cumsum_ptr + out_base, dA_cs, mask=q_mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_Bb",
-        "stride_Bl",
-        "stride_Cb",
-        "stride_Cl",
-        "stride_cb_b",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["seqlen", "nchunks"])
 def _ssd_cb_fwd_kernel(
     B_ptr,
     C_ptr,
@@ -242,20 +232,20 @@ def _ssd_cb_fwd_kernel(
         offs_n = tl.arange(0, BLOCK_N).to(tl.int64)
         n_mask = offs_n < dstate
         C_ptrs = C_ptr + b * stride_Cb + t_q[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
-        B_ptrs = B_ptr + b * stride_Bb + t_s[:, None] * stride_Bl + g * stride_Bg + offs_n[None, :] * stride_Bn
+        B_ptrs = B_ptr + b * stride_Bb + t_s[None, :] * stride_Bl + g * stride_Bg + offs_n[:, None] * stride_Bn
         C_tile = tl.load(C_ptrs, mask=q_mask[:, None] & n_mask[None, :], other=0.0)
-        B_tile = tl.load(B_ptrs, mask=s_mask[:, None] & n_mask[None, :], other=0.0)
-        cb = _dot_fp32(C_tile, tl.trans(B_tile), DOT_MODE)
+        B_tile = tl.load(B_ptrs, mask=n_mask[:, None] & s_mask[None, :], other=0.0)
+        cb = _dot_fp32(C_tile, B_tile, DOT_MODE)
     else:
         cb = tl.zeros((BLOCK_Q, BLOCK_S), dtype=tl.float32)
         for n_start in range(0, dstate, BLOCK_N):
             offs_n = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = offs_n < dstate
             C_ptrs = C_ptr + b * stride_Cb + t_q[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
-            B_ptrs = B_ptr + b * stride_Bb + t_s[:, None] * stride_Bl + g * stride_Bg + offs_n[None, :] * stride_Bn
+            B_ptrs = B_ptr + b * stride_Bb + t_s[None, :] * stride_Bl + g * stride_Bg + offs_n[:, None] * stride_Bn
             C_tile = tl.load(C_ptrs, mask=q_mask[:, None] & n_mask[None, :], other=0.0)
-            B_tile = tl.load(B_ptrs, mask=s_mask[:, None] & n_mask[None, :], other=0.0)
-            cb += _dot_fp32(C_tile, tl.trans(B_tile), DOT_MODE)
+            B_tile = tl.load(B_ptrs, mask=n_mask[:, None] & s_mask[None, :], other=0.0)
+            cb += _dot_fp32(C_tile, B_tile, DOT_MODE)
 
     out_ptrs = (
         cb_group_ptr
@@ -268,20 +258,7 @@ def _ssd_cb_fwd_kernel(
     tl.store(out_ptrs, cb, mask=q_mask[:, None] & s_mask[None, :])
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_xb",
-        "stride_xl",
-        "stride_Bb",
-        "stride_Bl",
-        "stride_dtb",
-        "stride_dth",
-        "stride_seqb",
-        "stride_sb",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_chunk_state_fwd_kernel(
     x_ptr,
     B_ptr,
@@ -359,9 +336,9 @@ def _ssd_chunk_state_fwd_kernel(
             valid_l = l_mask
         scale = tl.where(valid_l, dt_l * tl.exp(tl.minimum((dA_end - dA_l).to(tl.float32), 0.0)), 0.0)
 
-        x_ptrs = x_ptr + b * stride_xb + t[:, None] * stride_xl + h * stride_xh + offs_p[None, :] * stride_xp
-        x_tile = tl.load(x_ptrs, mask=valid_l[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
-        x_scaled = tl.trans(x_tile * scale[:, None])
+        x_ptrs = x_ptr + b * stride_xb + t[None, :] * stride_xl + h * stride_xh + offs_p[:, None] * stride_xp
+        x_tile = tl.load(x_ptrs, mask=p_mask[:, None] & valid_l[None, :], other=0.0).to(tl.float32)
+        x_scaled = x_tile * scale[None, :]
 
         B_ptrs = B_ptr + b * stride_Bb + t[:, None] * stride_Bl + g * stride_Bg + offs_n[None, :] * stride_Bn
         B_tile = tl.load(B_ptrs, mask=valid_l[:, None] & n_mask[None, :], other=0.0)
@@ -378,19 +355,7 @@ def _ssd_chunk_state_fwd_kernel(
     tl.store(s_ptrs, acc, mask=p_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_cb",
-        "stride_dab",
-        "stride_dah",
-        "stride_ib",
-        "stride_seqb",
-        "stride_ob",
-        "stride_fb",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_state_passing_fwd_kernel(
     chunk_states_ptr,
     dA_cumsum_ptr,
@@ -472,22 +437,7 @@ def _ssd_state_passing_fwd_kernel(
     tl.store(final_states_ptr + b * stride_fb + h * stride_fh + offs_pn * stride_fpn, state, mask=pn_mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_xb",
-        "stride_xl",
-        "stride_Cb",
-        "stride_Cl",
-        "stride_cb_b",
-        "stride_dtb",
-        "stride_dth",
-        "stride_sb",
-        "stride_seqb",
-        "stride_ob",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_chunk_scan_fwd_kernel(
     x_ptr,
     C_ptr,
@@ -535,18 +485,21 @@ def _ssd_chunk_scan_fwd_kernel(
     HAS_D: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     DOT_MODE: tl.constexpr,
+    H_TILE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    h = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(0).to(tl.int64)
     pid_mp = tl.program_id(1).to(tl.int64)
     pid_bk = tl.program_id(2).to(tl.int64)
 
     b = pid_bk // nchunks
     k = pid_bk - b * nchunks
-    g = h // heads_per_group
+    h0 = pid_h * H_TILE
+    h1 = h0 + 1
+    g = h0 // heads_per_group
     num_p = tl.cdiv(headdim, BLOCK_P)
     pid_m = pid_mp // num_p
     pid_p = pid_mp - pid_m * num_p
@@ -561,8 +514,11 @@ def _ssd_chunk_scan_fwd_kernel(
     p_mask = offs_p < headdim
     t_m = chunk_start + offs_m
 
-    dt_base = b * stride_dtb + h * stride_dth + k * stride_dtk
-    dA_m = tl.load(dA_cumsum_ptr + dt_base + offs_m * stride_dtq, mask=m_mask, other=0.0)
+    dt_base0 = b * stride_dtb + h0 * stride_dth + k * stride_dtk
+    dA_m0 = tl.load(dA_cumsum_ptr + dt_base0 + offs_m * stride_dtq, mask=m_mask, other=0.0)
+    if H_TILE == 2:
+        dt_base1 = dt_base0 + stride_dth
+        dA_m1 = tl.load(dA_cumsum_ptr + dt_base1 + offs_m * stride_dtq, mask=m_mask, other=0.0)
 
     if HAS_SEQ_IDX:
         seq_m = tl.load(seq_idx_ptr + b * stride_seqb + t_m * stride_seql, mask=m_mask, other=-2)
@@ -572,20 +528,30 @@ def _ssd_chunk_scan_fwd_kernel(
         seq_m = tl.zeros((BLOCK_M,), dtype=tl.int32)
         off_valid = m_mask
 
-    # Off-diagonal contribution from incoming chunk state; heads in group g share C in L2.
-    acc = tl.zeros((BLOCK_M, BLOCK_P), dtype=tl.float32)
-    s_base = states_in_ptr + b * stride_sb + k * stride_sk + h * stride_sh
+    # Off-diagonal contribution from incoming chunk state, reusing group-shared C across H_TILE heads.
+    acc0 = tl.zeros((BLOCK_M, BLOCK_P), dtype=tl.float32)
+    s_base0 = states_in_ptr + b * stride_sb + k * stride_sk + h0 * stride_sh
+    if H_TILE == 2:
+        acc1 = tl.zeros((BLOCK_M, BLOCK_P), dtype=tl.float32)
+        s_base1 = s_base0 + stride_sh
     for n_start in range(0, dstate, BLOCK_N):
         offs_n = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
         n_mask = offs_n < dstate
         C_ptrs = C_ptr + b * stride_Cb + t_m[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
         C_tile = tl.load(C_ptrs, mask=off_valid[:, None] & n_mask[None, :], other=0.0)
-        S_ptrs = s_base + offs_p[:, None] * stride_sp + offs_n[None, :] * stride_sn
-        S_tile = tl.load(S_ptrs, mask=p_mask[:, None] & n_mask[None, :], other=0.0)
-        acc += _dot_fp32(C_tile, tl.trans(S_tile), DOT_MODE)
+        S_ptrs0 = s_base0 + offs_p[None, :] * stride_sp + offs_n[:, None] * stride_sn
+        S_tile0 = tl.load(S_ptrs0, mask=n_mask[:, None] & p_mask[None, :], other=0.0)
+        acc0 += _dot_fp32(C_tile, S_tile0, DOT_MODE)
+        if H_TILE == 2:
+            S_ptrs1 = s_base1 + offs_p[None, :] * stride_sp + offs_n[:, None] * stride_sn
+            S_tile1 = tl.load(S_ptrs1, mask=n_mask[:, None] & p_mask[None, :], other=0.0)
+            acc1 += _dot_fp32(C_tile, S_tile1, DOT_MODE)
 
-    acc = acc * tl.where(off_valid, tl.exp(dA_m.to(tl.float32)), 0.0)[:, None]
-    d_val = tl.load(D_ptr + h).to(tl.float32) if HAS_D else 0.0
+    acc0 = acc0 * tl.where(off_valid, tl.exp(dA_m0.to(tl.float32)), 0.0)[:, None]
+    d_val0 = tl.load(D_ptr + h0).to(tl.float32) if HAS_D else 0.0
+    if H_TILE == 2:
+        acc1 = acc1 * tl.where(off_valid, tl.exp(dA_m1.to(tl.float32)), 0.0)[:, None]
+        d_val1 = tl.load(D_ptr + h1).to(tl.float32) if HAS_D else 0.0
 
     # Intra-chunk causal lower-triangular blocks reading precomputed group-shared cb_group from L2.
     cb_base = cb_group_ptr + b * stride_cb_b + k * stride_cb_k + g * stride_cb_g
@@ -605,41 +571,45 @@ def _ssd_chunk_scan_fwd_kernel(
             seq_s = tl.load(seq_idx_ptr + b * stride_seqb + t_s * stride_seql, mask=s_mask, other=-3)
             valid = valid & (seq_m[:, None] == seq_s[None, :])
 
-        dA_s = tl.load(dA_cumsum_ptr + dt_base + offs_s * stride_dtq, mask=s_mask, other=0.0)
-        dt_s = tl.load(dt_ptr + dt_base + offs_s * stride_dtq, mask=s_mask, other=0.0)
-        decay = tl.where(valid, tl.exp(tl.minimum((dA_m[:, None] - dA_s[None, :]).to(tl.float32), 0.0)), 0.0)
-        weights = cb * decay * dt_s[None, :]
-        x_ptrs = x_ptr + b * stride_xb + t_s[:, None] * stride_xl + h * stride_xh + offs_p[None, :] * stride_xp
-        x_tile = tl.load(x_ptrs, mask=s_mask[:, None] & p_mask[None, :], other=0.0)
-        acc += _dot_fp32(weights, x_tile, DOT_MODE)
+        dA_s0 = tl.load(dA_cumsum_ptr + dt_base0 + offs_s * stride_dtq, mask=s_mask, other=0.0)
+        dt_s0 = tl.load(dt_ptr + dt_base0 + offs_s * stride_dtq, mask=s_mask, other=0.0)
+        decay0 = tl.where(valid, tl.exp(tl.minimum((dA_m0[:, None] - dA_s0[None, :]).to(tl.float32), 0.0)), 0.0)
+        weights0 = cb * decay0 * dt_s0[None, :]
+        x_ptrs0 = x_ptr + b * stride_xb + t_s[:, None] * stride_xl + h0 * stride_xh + offs_p[None, :] * stride_xp
+        x_tile0 = tl.load(x_ptrs0, mask=s_mask[:, None] & p_mask[None, :], other=0.0)
+        acc0 += _dot_fp32(weights0, x_tile0, DOT_MODE)
         if HAS_D and (BLOCK_S == BLOCK_M):
-            is_diag = s_start == pid_m * BLOCK_M
-            if is_diag:
-                acc += d_val * x_tile.to(tl.float32)
+            is_diag0 = s_start == pid_m * BLOCK_M
+            if is_diag0:
+                acc0 += d_val0 * x_tile0.to(tl.float32)
+
+        if H_TILE == 2:
+            dA_s1 = tl.load(dA_cumsum_ptr + dt_base1 + offs_s * stride_dtq, mask=s_mask, other=0.0)
+            dt_s1 = tl.load(dt_ptr + dt_base1 + offs_s * stride_dtq, mask=s_mask, other=0.0)
+            decay1 = tl.where(valid, tl.exp(tl.minimum((dA_m1[:, None] - dA_s1[None, :]).to(tl.float32), 0.0)), 0.0)
+            weights1 = cb * decay1 * dt_s1[None, :]
+            x_tile1 = tl.load(x_ptrs0 + stride_xh, mask=s_mask[:, None] & p_mask[None, :], other=0.0)
+            acc1 += _dot_fp32(weights1, x_tile1, DOT_MODE)
+            if HAS_D and (BLOCK_S == BLOCK_M):
+                is_diag1 = s_start == pid_m * BLOCK_M
+                if is_diag1:
+                    acc1 += d_val1 * x_tile1.to(tl.float32)
 
     if HAS_D and (BLOCK_S != BLOCK_M):
-        x_m_ptrs = x_ptr + b * stride_xb + t_m[:, None] * stride_xl + h * stride_xh + offs_p[None, :] * stride_xp
-        x_m = tl.load(x_m_ptrs, mask=m_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
-        acc += d_val * x_m
+        x_m_ptrs0 = x_ptr + b * stride_xb + t_m[:, None] * stride_xl + h0 * stride_xh + offs_p[None, :] * stride_xp
+        x_m0 = tl.load(x_m_ptrs0, mask=m_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
+        acc0 += d_val0 * x_m0
+        if H_TILE == 2:
+            x_m1 = tl.load(x_m_ptrs0 + stride_xh, mask=m_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
+            acc1 += d_val1 * x_m1
 
-    o_ptrs = out_ptr + b * stride_ob + t_m[:, None] * stride_ol + h * stride_oh + offs_p[None, :] * stride_op
-    tl.store(o_ptrs, acc, mask=m_mask[:, None] & p_mask[None, :])
+    o_ptrs0 = out_ptr + b * stride_ob + t_m[:, None] * stride_ol + h0 * stride_oh + offs_p[None, :] * stride_op
+    tl.store(o_ptrs0, acc0, mask=m_mask[:, None] & p_mask[None, :])
+    if H_TILE == 2:
+        tl.store(o_ptrs0 + stride_oh, acc1, mask=m_mask[:, None] & p_mask[None, :])
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_dob",
-        "stride_dol",
-        "stride_Cb",
-        "stride_Cl",
-        "stride_dab",
-        "stride_dah",
-        "stride_seqb",
-        "stride_dsb",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_bwd_dstates_kernel(
     dout_ptr,
     C_ptr,
@@ -712,13 +682,12 @@ def _ssd_bwd_dstates_kernel(
             valid_l = l_mask
         scale = tl.where(valid_l, tl.exp(dA_l.to(tl.float32)), 0.0)
 
-        do_ptrs = dout_ptr + b * stride_dob + t[:, None] * stride_dol + h * stride_doh + offs_p[None, :] * stride_dop
-        do_tile = tl.load(do_ptrs, mask=valid_l[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
-        do_scaled = tl.trans(do_tile * scale[:, None])
+        do_ptrs = dout_ptr + b * stride_dob + t[None, :] * stride_dol + h * stride_doh + offs_p[:, None] * stride_dop
+        do_tile = tl.load(do_ptrs, mask=p_mask[:, None] & valid_l[None, :], other=0.0).to(tl.float32) * scale[None, :]
 
         C_ptrs = C_ptr + b * stride_Cb + t[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
         C_tile = tl.load(C_ptrs, mask=valid_l[:, None] & n_mask[None, :], other=0.0)
-        acc += _dot_fp32(do_scaled, C_tile, DOT_MODE)
+        acc += _dot_fp32(do_tile, C_tile, DOT_MODE)
 
     ds_ptrs = (
         dstates_ptr
@@ -731,22 +700,7 @@ def _ssd_bwd_dstates_kernel(
     tl.store(ds_ptrs, acc, mask=p_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_sb",
-        "stride_dsb",
-        "stride_dab",
-        "stride_dah",
-        "stride_dfb",
-        "stride_seqb",
-        "stride_dcb",
-        "stride_dpb",
-        "stride_dph",
-        "stride_dib",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "stride_dpb", "stride_dph", "seqlen", "nchunks"])
 def _ssd_state_passing_bwd_kernel(
     states_in_ptr,
     dstates_in_ptr,
@@ -861,27 +815,7 @@ def _ssd_state_passing_bwd_kernel(
         )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_xb",
-        "stride_xl",
-        "stride_dob",
-        "stride_dol",
-        "stride_Bb",
-        "stride_Bl",
-        "stride_cb_b",
-        "stride_dtb",
-        "stride_dth",
-        "stride_dcb",
-        "stride_seqb",
-        "stride_dxb",
-        "stride_epb",
-        "stride_eph",
-        "stride_dDb",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "stride_epb", "stride_eph", "stride_dDb", "seqlen", "nchunks"])
 def _ssd_bwd_dx_ddt_dA_dD_kernel(
     x_ptr,
     dout_ptr,
@@ -1009,12 +943,10 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
             l_mask = offs_l < chunk_len
             t_l = chunk_start + offs_l
 
-            cb_t = tl.trans(
-                tl.load(
-                    cb_base + offs_l[:, None] * stride_cb_q + offs_s[None, :] * stride_cb_s,
-                    mask=l_mask[:, None] & s_mask[None, :],
-                    other=0.0,
-                )
+            cb_t = tl.load(
+                cb_base + offs_l[None, :] * stride_cb_q + offs_s[:, None] * stride_cb_s,
+                mask=s_mask[:, None] & l_mask[None, :],
+                other=0.0,
             )
             valid = (offs_l[None, :] >= offs_s[:, None]) & s_mask[:, None] & l_mask[None, :]
             if HAS_SEQ_IDX:
@@ -1037,9 +969,9 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
             n_mask = offs_n < dstate
             B_ptrs = B_ptr + b * stride_Bb + t_s[:, None] * stride_Bl + g * stride_Bg + offs_n[None, :] * stride_Bn
             B_tile = tl.load(B_ptrs, mask=cs_valid[:, None] & n_mask[None, :], other=0.0)
-            DCS_ptrs = dcs_base + offs_p[:, None] * stride_dcp + offs_n[None, :] * stride_dcn
-            DCS_tile = tl.load(DCS_ptrs, mask=p_mask[:, None] & n_mask[None, :], other=0.0)
-            dx_cs += _dot_fp32(B_tile, tl.trans(DCS_tile), DOT_MODE)
+            DCS_ptrs = dcs_base + offs_p[None, :] * stride_dcp + offs_n[:, None] * stride_dcn
+            DCS_tile = tl.load(DCS_ptrs, mask=n_mask[:, None] & p_mask[None, :], other=0.0)
+            dx_cs += _dot_fp32(B_tile, DCS_tile, DOT_MODE)
         dx_cs = dx_cs * scale_end[:, None]
 
         x_s_ptrs = x_ptr + b * stride_xb + t_s[:, None] * stride_xl + h * stride_xh + offs_p[None, :] * stride_xp
@@ -1074,23 +1006,7 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
         )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_xb",
-        "stride_xl",
-        "stride_dob",
-        "stride_dol",
-        "stride_cb_b",
-        "stride_dtb",
-        "stride_dth",
-        "stride_seqb",
-        "stride_dcb_b",
-        "stride_drb",
-        "stride_drh",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_bwd_dcb_group_kernel(
     x_ptr,
     dout_ptr,
@@ -1205,10 +1121,10 @@ def _ssd_bwd_dcb_group_kernel(
             do_q_ptrs = (
                 dout_ptr + b * stride_dob + t_q[:, None] * stride_dol + h * stride_doh + offs_p[None, :] * stride_dop
             )
-            x_s_ptrs = x_ptr + b * stride_xb + t_s[:, None] * stride_xl + h * stride_xh + offs_p[None, :] * stride_xp
+            x_s_ptrs = x_ptr + b * stride_xb + t_s[None, :] * stride_xl + h * stride_xh + offs_p[:, None] * stride_xp
             do_tile = tl.load(do_q_ptrs, mask=q_mask[:, None] & p_mask[None, :], other=0.0)
-            x_tile = tl.load(x_s_ptrs, mask=s_mask[:, None] & p_mask[None, :], other=0.0)
-            dout_x += _dot_fp32(do_tile, tl.trans(x_tile), DOT_MODE)
+            x_tile = tl.load(x_s_ptrs, mask=p_mask[:, None] & s_mask[None, :], other=0.0)
+            dout_x += _dot_fp32(do_tile, x_tile, DOT_MODE)
 
         dcb_h = (
             dout_x
@@ -1238,26 +1154,7 @@ def _ssd_bwd_dcb_group_kernel(
     tl.store(out_ptrs, dcb_acc, mask=store_mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_dob",
-        "stride_dol",
-        "stride_Bb",
-        "stride_Bl",
-        "stride_Cb",
-        "stride_Cl",
-        "stride_dab",
-        "stride_dah",
-        "stride_sb",
-        "stride_seqb",
-        "stride_dcb_b",
-        "stride_dCb",
-        "stride_daob",
-        "stride_daoh",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_bwd_dC_kernel(
     dout_ptr,
     B_ptr,
@@ -1398,22 +1295,7 @@ def _ssd_bwd_dC_kernel(
     tl.store(dC_ptrs, dC_acc.to(dC_ptr.dtype.element_ty), mask=q_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_xb",
-        "stride_xl",
-        "stride_Cb",
-        "stride_Cl",
-        "stride_dtb",
-        "stride_dth",
-        "stride_dcb",
-        "stride_seqb",
-        "stride_dcb_b",
-        "stride_dBb",
-        "seqlen",
-        "nchunks",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
 def _ssd_bwd_dB_kernel(
     x_ptr,
     C_ptr,
@@ -1525,12 +1407,10 @@ def _ssd_bwd_dB_kernel(
         offs_l = l_start + tl.arange(0, BLOCK_S).to(tl.int64)
         l_mask = offs_l < chunk_len
         t_l = chunk_start + offs_l
-        dcb_t_tile = tl.trans(
-            tl.load(
-                dcb_base + offs_l[:, None] * stride_dcb_q + offs_q[None, :] * stride_dcb_s,
-                mask=l_mask[:, None] & q_mask[None, :],
-                other=0.0,
-            )
+        dcb_t_tile = tl.load(
+            dcb_base + offs_l[None, :] * stride_dcb_q + offs_q[:, None] * stride_dcb_s,
+            mask=q_mask[:, None] & l_mask[None, :],
+            other=0.0,
         )
         C_ptrs = C_ptr + b * stride_Cb + t_l[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
         C_tile = tl.load(C_ptrs, mask=l_mask[:, None] & n_mask[None, :], other=0.0)
@@ -1932,7 +1812,7 @@ class _Mamba2SSD(torch.autograd.Function):
             BLOCK_N=block_n_large,
             BLOCK_K=block_k,
             num_warps=4,
-            num_stages=2 if block_n_large > 64 else _bwd_stages(device, dot_mode, heavy=False),
+            num_stages=_bwd_stages(device, dot_mode, heavy=False),
         )
 
         dim_pn = headdim * dstate
@@ -1986,11 +1866,12 @@ class _Mamba2SSD(torch.autograd.Function):
         del chunk_states, cs_flat
 
         cb_group = _launch_ssd_cb_fwd(B_in, C_in, seqlen, nchunks, chunk_size, dstate, dot_mode)
+        h_tile = 2 if heads_per_group % 2 == 0 else 1
         block_m = _tile_dim(chunk_size, 64)
         block_s = block_m
         out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
         grid_scan = (
-            nheads,
+            nheads // h_tile,
             triton.cdiv(chunk_size, block_m) * triton.cdiv(headdim, block_p),
             batch * nchunks,
         )
@@ -2041,6 +1922,7 @@ class _Mamba2SSD(torch.autograd.Function):
             HAS_D=D is not None,
             HAS_SEQ_IDX=seq_c is not None,
             DOT_MODE=dot_mode,
+            H_TILE=h_tile,
             BLOCK_M=block_m,
             BLOCK_P=block_p,
             BLOCK_S=block_s,
@@ -2141,7 +2023,7 @@ class _Mamba2SSD(torch.autograd.Function):
             BLOCK_N=block_n_large,
             BLOCK_K=block_k,
             num_warps=4,
-            num_stages=2 if block_n_large > 64 else _bwd_stages(device, dot_mode, heavy=False),
+            num_stages=_bwd_stages(device, dot_mode, heavy=False),
         )
 
         # 2. Reverse inter-chunk state passing.
@@ -2448,7 +2330,7 @@ class _Mamba2SSD(torch.autograd.Function):
             BLOCK_S=block_s,
             BLOCK_P=block_p,
             BLOCK_N=block_n_large,
-            num_warps=8 if block_n_large > 64 else 4,
+            num_warps=4,
             num_stages=bc_stages,
         )
         _ssd_bwd_dB_kernel[grid_bc](
