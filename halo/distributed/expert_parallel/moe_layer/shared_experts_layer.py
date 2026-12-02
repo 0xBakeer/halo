@@ -7,7 +7,12 @@ from functools import partial
 import torch
 import torch.nn as nn
 
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.layer import (
+    EPMoELayerBase,
+    _DeterministicSplitInput,
+    _get_shared_overlap_stream,
+    combine_shared_overlap_enabled,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 
@@ -20,13 +25,21 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         orig_shape = hidden_states.shape
-        flat = hidden_states.view(-1, orig_shape[-1])
-        topk_indices, topk_weights = self._route_hidden_states(flat, **kwargs)
         shared = getattr(self, self._shared_expert_attr, None) is not None
-        shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
-        return self._dispatch_compute_combine_shared(
-            flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn
-        )
+        shared_in = hidden_states
+        routed_in = hidden_states
+        if shared and hidden_states.is_cuda and self.ep_size > 1 and combine_shared_overlap_enabled():
+            scope = active_recompute_scope()
+            if scope is not None and scope.is_recompute and hidden_states.requires_grad:
+                routed_in, shared_in = _DeterministicSplitInput.apply(
+                    hidden_states, _get_shared_overlap_stream(hidden_states.device)
+                )
+        flat = routed_in.view(-1, orig_shape[-1])
+        topk_indices, topk_weights = self._route_hidden_states(flat, **kwargs)
+        shared_fn = partial(self._shared_expert_output, shared_in) if shared else None
+        idx_i64 = topk_indices if topk_indices.dtype == torch.int64 else topk_indices.long()
+        w_f32 = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()
+        return self._dispatch_compute_combine_shared(flat, idx_i64, w_f32, hidden_states.dtype, orig_shape, shared_fn)
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         return self.route_tokens_to_experts(self._router_logits(flat).float())

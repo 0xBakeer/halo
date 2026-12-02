@@ -277,7 +277,23 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     def later_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
         # FSDP2's pre-forward casts unless the group is in PRE_BACKWARD, as in a non-reentrant recompute.
         if cast is not None and state._training_state != TrainingState.PRE_BACKWARD:
-            args, kwargs = _apply_to_tensors(cast, args), _apply_to_tensors(cast, kwargs)
+            target_dtype = policy.param_dtype
+            if not (len(args) == 1 and isinstance(args[0], torch.Tensor) and args[0].dtype == target_dtype):
+                args = _apply_to_tensors(cast, args)
+            if kwargs:
+                needs_kw_cast = False
+                for v in kwargs.values():
+                    if v is None or isinstance(v, (int, bool, str)):
+                        continue
+                    if isinstance(v, torch.Tensor):
+                        if v.is_floating_point() and v.dtype != target_dtype:
+                            needs_kw_cast = True
+                            break
+                    else:
+                        needs_kw_cast = True
+                        break
+                if needs_kw_cast:
+                    kwargs = _apply_to_tensors(cast, kwargs)
         if is_bw() and not group.is_unsharded:
             group.unshard()
             group.wait_for_unshard()

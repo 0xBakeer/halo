@@ -267,12 +267,12 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        unpermute_args = (
-            expert_out.to(output_dtype).contiguous(),
-            sorted_weights.to(output_dtype),
-            sorted_token_idx,
-            inv_map,
+        expert_out_c = (
+            expert_out
+            if (expert_out.dtype == output_dtype and expert_out.is_contiguous())
+            else expert_out.to(output_dtype).contiguous()
         )
+        weights_c = sorted_weights if sorted_weights.dtype == output_dtype else sorted_weights.to(output_dtype)
         scope = active_recompute_scope() if self.ep_size > 1 else None
         if (
             scope is not None
@@ -280,16 +280,11 @@ class EPExpertComputeMixin:
             and type(self)._compute_experts is EPExpertComputeMixin._compute_experts
         ):
             # ReplayCombineFunction discards the recomputed unpermuted tensor; skip the dead gather-reduce launch.
-            return MoEWeightedUnpermuteSkipForward.apply(
-                expert_out.to(output_dtype).contiguous(),
-                sorted_weights.to(output_dtype),
-                sorted_token_idx,
-                inv_map.shape[0],
-            )
+            return MoEWeightedUnpermuteSkipForward.apply(expert_out_c, weights_c, sorted_token_idx, inv_map.shape[0])
         unpermute_pad = None if (scope is not None and scope.is_recompute) else wire_pad
         if unpermute_pad is not None and getattr(MoEWeightedUnpermute, "_supports_pad_to", False):
-            return MoEWeightedUnpermute.apply(*unpermute_args, unpermute_pad)
-        return MoEWeightedUnpermute.apply(*unpermute_args)
+            return MoEWeightedUnpermute.apply(expert_out_c, weights_c, sorted_token_idx, inv_map, unpermute_pad)
+        return MoEWeightedUnpermute.apply(expert_out_c, weights_c, sorted_token_idx, inv_map)
 
     def _grouped_expert_ffn(
         self,

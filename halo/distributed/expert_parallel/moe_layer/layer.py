@@ -35,6 +35,52 @@ _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
+def combine_shared_overlap_enabled() -> bool:
+    """Read per call so A/B runs can toggle ``HALO_EP_COMBINE_SHARED_OVERLAP`` without reinstalling."""
+    return env_flag("HALO_EP_COMBINE_SHARED_OVERLAP", False)
+
+
+def _get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _shared_overlap_streams.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=idx)
+        _shared_overlap_streams[idx] = stream
+    return stream
+
+
+def wait_shared_overlap_stream() -> None:
+    """Synchronize the current stream with any active shared-expert overlap side stream on this device."""
+    if not _shared_overlap_streams or not torch.cuda.is_available():
+        return
+    idx = torch.cuda.current_device()
+    side = _shared_overlap_streams.get(idx)
+    if side is not None:
+        torch.cuda.current_stream(idx).wait_stream(side)
+
+
+class _DeterministicSplitInput(torch.autograd.Function):
+    """Split a layer input into routed and shared branches while keeping backward gradient addition deterministic on
+    the current stream after the shared branch's side stream completes."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, side_stream: torch.cuda.Stream):
+        ctx.side_stream = side_stream
+        return x, x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_routed: torch.Tensor | None, grad_shared: torch.Tensor | None):
+        cur = torch.cuda.current_stream(ctx.side_stream.device)
+        cur.wait_stream(ctx.side_stream)
+        if grad_shared is not None:
+            grad_shared.record_stream(cur)
+        if grad_routed is None:
+            return grad_shared, None
+        if grad_shared is None:
+            return grad_routed, None
+        return grad_routed + grad_shared, None
+
+
 class EPMoELayerBase(
     EPExpertComputeMixin,
     EPRoutingMixin,
@@ -293,12 +339,47 @@ class EPMoELayerBase(
 
         scope = active_recompute_scope()
         # Skip side-stream overlap during GC recompute, where dispatch/combine replay without launching collectives.
+        if combine_shared_overlap_enabled() and flat.is_cuda and self.ep_size > 1 and not _SHARED_OVERLAP_ENABLED:
+            side = _get_shared_overlap_stream(flat.device)
+            current = torch.cuda.current_stream(flat.device)
+            if scope is not None and scope.is_recompute:
+                # Recompute runs shared_fn on the side stream so PyTorch binds shared_experts backward to the side
+                # stream (overlapping DeepEP combine_backward/dispatch_backward) while _DeterministicSplitInput joins
+                # grad_routed + grad_shared deterministically on current stream.
+                side.wait_stream(current)
+                with torch.cuda.stream(side):
+                    shared = shared_fn()
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+                current.wait_stream(side)
+                shared.record_stream(current)
+                return add_or_skip_recompute(routed, shared)
+
+            # Pass 1 (non-recompute): launch combine FIRST (14 SMs) on current stream, then immediately schedule
+            # shared_fn() onto the side stream so the remaining SMs hide shared_experts inside the combine barrier wait.
+            ev_in = torch.cuda.Event()
+            ev_in.record(current)
+            shared_box: list[torch.Tensor] = []
+
+            def _launch_shared_after_combine() -> None:
+                side.wait_event(ev_in)
+                with torch.cuda.stream(side):
+                    shared_box.append(shared_fn())
+
+            self._post_combine_hook = _launch_shared_after_combine
+            try:
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            finally:
+                self._post_combine_hook = None
+            if shared_box:
+                shared = shared_box[0]
+                current.wait_stream(side)
+                shared.record_stream(current)
+                return routed + shared
+            return routed + shared_fn()
+
         if _SHARED_OVERLAP_ENABLED and flat.is_cuda and not (scope is not None and scope.is_recompute):
-            idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
-            if idx not in _shared_overlap_streams:
-                _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
-            side = _shared_overlap_streams[idx]
-            current = torch.cuda.current_stream()
+            side = _get_shared_overlap_stream(flat.device)
+            current = torch.cuda.current_stream(flat.device)
             side.wait_stream(current)
             with torch.cuda.stream(side):
                 shared = shared_fn()
@@ -345,6 +426,9 @@ class EPMoELayerBase(
 
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+        post_combine = getattr(self, "_post_combine_hook", None)
+        if post_combine is not None:
+            post_combine()
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the

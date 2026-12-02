@@ -23,7 +23,11 @@ from halo.kernels.dead_recompute import (
     has_non_fsdp_hooks,
 )
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation, warm_fused_relu2_kernels
-from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, warm_mamba2_ssd_kernels
+from halo.kernels.mamba2_ssd import (
+    mamba2_ssd_chunk_scan,
+    mamba2_ssd_chunk_scan_packed_xbc,
+    warm_mamba2_ssd_kernels,
+)
 from halo.kernels.rms_norm_gated import grouped_rms_norm_gated, warm_grouped_rms_norm_gated_kernels
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -91,6 +95,10 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
 _row_layout = TensorMemo(_resolve_row_layout)
+_seq_idx_i32 = TensorMemo(
+    lambda t: t if (t.dtype == torch.int32 and t.is_contiguous()) else t.to(torch.int32).contiguous()
+)
+_MIXER_FAST_KWARGS = frozenset({"cache", "attention_mask", "seq_idx"})
 
 
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -276,6 +284,58 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
+        if (
+            len(args) == 1
+            and uses_mamba2_kernels()
+            and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
+            and nemotron_modeling.mamba2_split_conv1d_scan_combined is _no_fused_scan
+            and kwargs.get("cache") is None
+            and kwargs.get("attention_mask") is None
+            and not (kwargs.keys() - _MIXER_FAST_KWARGS)
+            and not (
+                self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
+            )
+            and nemotron_modeling.causal_conv1d_fn is not None
+        ):
+            hidden_states = args[0]
+            precision = resolve_mamba2_precision()
+            ssd_dtypes = _AUTO_SSD_DTYPES if precision.strip().lower() == "auto" else _SUPPORTED_KERNEL_DTYPES
+            if hidden_states.is_cuda and hidden_states.numel() > 0 and hidden_states.dtype in ssd_dtypes:
+                batch_size, seq_len, _ = hidden_states.shape
+                projected_states = self.in_proj(hidden_states)
+                gate, hidden_states_B_C, dt = projected_states.split(
+                    [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
+                )
+                seq_idx = kwargs.get("seq_idx")
+                seq_idx_i32 = _seq_idx_i32(seq_idx) if seq_idx is not None else None
+                conv_kwargs = {"seq_idx": seq_idx_i32} if seq_idx_i32 is not None else {}
+                conv_out = nemotron_modeling.causal_conv1d_fn(
+                    hidden_states_B_C.transpose(1, 2),
+                    self.conv1d.weight.squeeze(1),
+                    self.conv1d.bias,
+                    activation=self.activation,
+                    **conv_kwargs,
+                ).transpose(1, 2)
+                with torch.autocast(hidden_states.device.type, enabled=False):
+                    A = -torch.exp(self.A_log.float())
+                    scan_output = mamba2_ssd_chunk_scan_packed_xbc(
+                        conv_out,
+                        dt,
+                        A,
+                        self.num_heads,
+                        self.head_dim,
+                        self.n_groups,
+                        self.ssm_state_size,
+                        self.chunk_size,
+                        D=self.D,
+                        dt_bias=self.dt_bias,
+                        dt_softplus=True,
+                        dt_limit=self.time_step_limit,
+                        seq_idx=seq_idx_i32,
+                        precision=precision,
+                    )
+                scan_output = self.norm(scan_output.reshape(batch_size, seq_len, -1), gate)
+                return self.out_proj(scan_output)
         return original_forward(self, *args, **kwargs)
 
     mixer_cls.__init__ = __init__
@@ -440,10 +500,7 @@ def _patch_nemotron_h_block() -> None:
     ):
         scope = active_recompute_scope()
         if (
-            scope is None
-            or not (scope.is_recompute and scope.is_reentrant)
-            or not dead_recompute_skip_enabled()
-            or cache is not None
+            cache is not None
             or kwargs.get("past_key_values") is not None
             or use_cache
             or has_non_fsdp_hooks(self)
@@ -466,6 +523,28 @@ def _patch_nemotron_h_block() -> None:
         norm_dtype = self.norm.weight.dtype
         norm_in = hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
         hidden_states = self.norm(norm_in)
+
+        do_skip = scope is not None and scope.is_recompute and scope.is_reentrant and dead_recompute_skip_enabled()
+        if not do_skip:
+            if self.block_type == "linear_attention":
+                hidden_states = self.mixer(
+                    hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+            elif self.block_type == "full_attention":
+                hidden_states, _ = self.mixer(
+                    hidden_states=hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            else:
+                hidden_states = self.mixer(hidden_states)
+            return residual + hidden_states
 
         cached = getattr(self, "_halo_tail_linears_cache", None)
         if cached is not None and cached[0] is self.mixer:

@@ -13,11 +13,18 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.models.gradient_checkpointing import in_backward_pass
+
 _DOT_BF16 = 0
 _DOT_FP16 = 1
 _DOT_TF32 = 2
 _DOT_IEEE = 3
 _PRECISION_TO_MODE = {"bf16": _DOT_BF16, "fp16": _DOT_FP16, "tf32": _DOT_TF32, "ieee": _DOT_IEEE}
+
+# Per-pass CompiledKernel caches keyed on (dev_idx, dtypes, flags, dot_mode, shape_meta) for 16B-aligned calls.
+# Automatically invalidated whenever a test clears kernel.device_caches.
+_FWD_FAST_CACHE: dict[tuple, list] = {}
+_BWD_FAST_CACHE: dict[tuple, list] = {}
 
 
 @functools.cache
@@ -417,7 +424,7 @@ def _ssd_state_passing_fwd_kernel(
                 state = tl.where(s_start == s_prev_end, state, 0.0)
         tl.store(
             states_in_ptr + b * stride_ob + k * stride_ok + h * stride_oh + offs_pn * stride_opn,
-            state,
+            state.to(states_in_ptr.dtype.element_ty),
             mask=pn_mask,
         )
 
@@ -769,7 +776,7 @@ def _ssd_state_passing_bwd_kernel(
 
         tl.store(
             dchunk_states_ptr + b * stride_dcb + k * stride_dck + h * stride_dch + offs_pn * stride_dcpn,
-            dstate,
+            dstate.to(dchunk_states_ptr.dtype.element_ty),
             mask=pn_mask,
         )
 
@@ -1153,7 +1160,7 @@ def _ssd_bwd_dcb_group_kernel(
         + offs_s[None, :] * stride_dcb_s
     )
     store_mask = q_store[:, None] & s_store[None, :]
-    tl.store(out_ptrs, dcb_acc, mask=store_mask)
+    tl.store(out_ptrs, dcb_acc.to(dcb_group_ptr.dtype.element_ty), mask=store_mask)
 
 
 @triton.jit(do_not_specialize=["stride_dah", "stride_seqb", "stride_daoh", "seqlen", "nchunks"])
@@ -1627,6 +1634,39 @@ def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
+def _fast_call(
+    kernel,
+    slots: list | None,
+    idx: int,
+    dev_idx: int,
+    grid3: tuple[int, int, int],
+    args: tuple,
+    kwargs: dict,
+) -> None:
+    """Invoke a cached Triton ``CompiledKernel`` directly on the hot path; falls back on miss or cache clear."""
+    if slots is not None:
+        ck = slots[idx]
+        if ck is not None and kernel.device_caches[dev_idx][0]:
+            ck[grid3](*args)
+            return
+        slots[idx] = kernel[grid3](*args, **kwargs)
+        return
+    kernel[grid3](*args, **kwargs)
+
+
+def _tensor4d_aligned16(t: torch.Tensor) -> bool:
+    return (
+        (t.data_ptr() & 15) == 0
+        and (t.stride(0) & 15) == 0
+        and (t.stride(1) & 15) == 0
+        and (t.stride(2) & 15) == 0
+        and t.stride(3) == 1
+        and t.stride(0) != 1
+        and t.stride(1) != 1
+        and t.stride(2) != 1
+    )
+
+
 def _launch_ssd_cb_fwd(
     B_in: torch.Tensor,
     C_in: torch.Tensor,
@@ -1635,6 +1675,10 @@ def _launch_ssd_cb_fwd(
     chunk_size: int,
     dstate: int,
     dot_mode: int,
+    *,
+    slots: list | None = None,
+    slot_idx: int = 3,
+    dev_idx: int = 0,
 ) -> torch.Tensor:
     """Precompute lower-triangular group-shared C @ B^T once per chunk (native BF16/FP16 WGMMA under TF32)."""
     batch, _, ngroups, _ = B_in.shape
@@ -1646,111 +1690,145 @@ def _launch_ssd_cb_fwd(
     num_lower_tiles = num_q_tiles * (num_q_tiles + 1) // 2
     cb_dot_mode = _native_dot_mode(dot_mode, C_in.dtype, B_in.dtype)
     cb_group = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
-    _ssd_cb_fwd_kernel[(num_lower_tiles, ngroups, batch * nchunks)](
-        B_in,
-        C_in,
-        cb_group,
-        B_in.stride(0),
-        B_in.stride(1),
-        B_in.stride(2),
-        B_in.stride(3),
-        C_in.stride(0),
-        C_in.stride(1),
-        C_in.stride(2),
-        C_in.stride(3),
-        cb_group.stride(0),
-        cb_group.stride(1),
-        cb_group.stride(2),
-        cb_group.stride(3),
-        cb_group.stride(4),
-        seqlen,
-        nchunks,
-        chunk_size,
-        dstate,
-        DOT_MODE=cb_dot_mode,
-        SINGLE_N=dstate <= block_n,
-        BLOCK_Q=block_q,
-        BLOCK_S=block_s,
-        BLOCK_N=block_n,
-        num_warps=4,
-        num_stages=_bwd_stages(device, cb_dot_mode, heavy=False),
+    _fast_call(
+        _ssd_cb_fwd_kernel,
+        slots,
+        slot_idx,
+        dev_idx,
+        (num_lower_tiles, ngroups, batch * nchunks),
+        (
+            B_in,
+            C_in,
+            cb_group,
+            B_in.stride(0),
+            B_in.stride(1),
+            B_in.stride(2),
+            B_in.stride(3),
+            C_in.stride(0),
+            C_in.stride(1),
+            C_in.stride(2),
+            C_in.stride(3),
+            cb_group.stride(0),
+            cb_group.stride(1),
+            cb_group.stride(2),
+            cb_group.stride(3),
+            cb_group.stride(4),
+            seqlen,
+            nchunks,
+            chunk_size,
+            dstate,
+        ),
+        {
+            "DOT_MODE": cb_dot_mode,
+            "SINGLE_N": dstate <= block_n,
+            "BLOCK_Q": block_q,
+            "BLOCK_S": block_s,
+            "BLOCK_N": block_n,
+            "num_warps": 4,
+            "num_stages": _bwd_stages(device, cb_dot_mode, heavy=False),
+        },
     )
     return cb_group
 
 
-class _Mamba2SSD(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        dt: torch.Tensor,
-        A: torch.Tensor,
-        B: torch.Tensor,
-        C: torch.Tensor,
-        chunk_size: int,
-        D: torch.Tensor | None,
-        dt_bias: torch.Tensor | None,
-        initial_states: torch.Tensor | None,
-        dt_softplus: bool,
-        dt_min: float,
-        dt_max: float,
-        return_final_states: bool,
-        seq_idx: torch.Tensor | None,
-        dot_mode: int,
-    ):
-        batch, seqlen, nheads, headdim = hidden_states.shape
-        ngroups, dstate = B.shape[2], B.shape[3]
-        if nheads % ngroups != 0:
-            raise ValueError(f"nheads ({nheads}) must be divisible by ngroups ({ngroups})")
-        if seq_idx is not None and tuple(seq_idx.shape) != (batch, seqlen):
-            raise ValueError(f"seq_idx shape {tuple(seq_idx.shape)} does not match (batch, seqlen)={(batch, seqlen)}")
-        if seqlen == 0:
-            empty_out = torch.empty(
-                (batch, 0, nheads, headdim), device=hidden_states.device, dtype=hidden_states.dtype
-            )
-            if return_final_states:
-                final = (
-                    initial_states.to(dtype=torch.float32, device=hidden_states.device).clone()
-                    if initial_states is not None
-                    else torch.zeros(
-                        (batch, nheads, headdim, dstate), device=hidden_states.device, dtype=torch.float32
-                    )
-                )
-                return empty_out, final
-            return empty_out
+def _ssd_forward_core(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    chunk_size: int,
+    D: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None,
+    dt_softplus: bool,
+    dt_min: float,
+    dt_max: float,
+    seq_idx: torch.Tensor | None,
+    dot_mode: int,
+    needs_any_grad: bool,
+):
+    batch, seqlen, nheads, headdim = hidden_states.shape
+    ngroups, dstate = B.shape[2], B.shape[3]
+    heads_per_group = nheads // ngroups
+    nchunks = math.ceil(seqlen / chunk_size)
+    q_pad = triton.next_power_of_2(chunk_size)
 
-        heads_per_group = nheads // ngroups
-        nchunks = math.ceil(seqlen / chunk_size)
-        q_pad = triton.next_power_of_2(chunk_size)
+    x = _ensure_last_contiguous(hidden_states)
+    # Compact strided dt views only when backward will save dt (avoids pinning projected_states while skipping Pass-1 copy).
+    dt_in = dt.contiguous() if dt.stride(-1) != 1 or (needs_any_grad and dt.stride(-2) > nheads) else dt
+    B_in = _ensure_last_contiguous(B)
+    C_in = _ensure_last_contiguous(C)
+    A_c = A if A.is_contiguous() else A.contiguous()
+    D_c = (D if D.is_contiguous() else D.contiguous()) if D is not None else A_c
+    bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else A_c
+    init_c = (
+        (initial_states if initial_states.is_contiguous() else initial_states.contiguous())
+        if initial_states is not None
+        else None
+    )
+    if seq_idx is None:
+        seq_c = None
+    elif seq_idx.dtype == torch.int32 and seq_idx.is_contiguous():
+        seq_c = seq_idx
+    else:
+        seq_c = seq_idx.to(torch.int32).contiguous()
+    seq_arg = seq_c if seq_c is not None else A_c
+    s_seqb, s_seql = (seq_c.stride(0), seq_c.stride(1)) if seq_c is not None else (0, 0)
+    round_dt = dt_in.dtype != torch.float32
 
-        x = _ensure_last_contiguous(hidden_states)
-        # Compact strided dt views (e.g. a split of in_proj's output) to coalesce reads and avoid pinning projected_states.
-        dt_in = dt.contiguous() if (dt.stride(-1) != 1 or dt.stride(-2) > nheads) else dt
-        B_in = _ensure_last_contiguous(B)
-        C_in = _ensure_last_contiguous(C)
-        A_c = A if A.is_contiguous() else A.contiguous()
-        D_c = (D if D.is_contiguous() else D.contiguous()) if D is not None else A_c
-        bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else A_c
-        init_c = (
-            (initial_states if initial_states.is_contiguous() else initial_states.contiguous())
-            if initial_states is not None
-            else None
+    device = x.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    # Pass-1 (no_grad) states_in is only consumed by _dot_fp32(DOT_MODE=0) which casts to bf16 -> bit-exact bf16 store.
+    states_dtype = torch.bfloat16 if (not needs_any_grad and dot_mode == _DOT_BF16) else torch.float32
+    use_fast = (
+        nchunks > 1
+        and init_c is None
+        and (nheads & 15) == 0
+        and (headdim & 15) == 0
+        and (dstate & 15) == 0
+        and (chunk_size & 15) == 0
+        and (dt_in.data_ptr() & 15) == 0
+        and dt_in.stride(2) == 1
+        and _tensor4d_aligned16(x)
+        and _tensor4d_aligned16(B_in)
+        and _tensor4d_aligned16(C_in)
+        and (seq_c is None or (seq_c.data_ptr() & 15) == 0)
+    )
+    slots: list | None = None
+    if use_fast:
+        fwd_key = (
+            dev_idx,
+            x.dtype,
+            dt_in.dtype,
+            A_c.dtype,
+            D_c.dtype if D is not None else None,
+            bias_c.dtype if dt_bias is not None else None,
+            states_dtype,
+            seq_c is not None,
+            dt_softplus,
+            dot_mode,
+            nheads,
+            headdim,
+            ngroups,
+            dstate,
+            chunk_size,
         )
-        if seq_idx is None:
-            seq_c = None
-        elif seq_idx.dtype == torch.int32 and seq_idx.is_contiguous():
-            seq_c = seq_idx
-        else:
-            seq_c = seq_idx.to(torch.int32).contiguous()
-        seq_arg = seq_c if seq_c is not None else A_c
-        s_seqb, s_seql = (seq_c.stride(0), seq_c.stride(1)) if seq_c is not None else (0, 0)
-        round_dt = dt_in.dtype != torch.float32
+        slots = _FWD_FAST_CACHE.get(fwd_key)
+        if slots is None:
+            slots = [None, None, None, None, None]
+            _FWD_FAST_CACHE[fwd_key] = slots
 
-        device = x.device
-        dt_out = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
-        dA_cumsum = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float64)
+    dt_out = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
+    dA_cumsum = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float64)
 
-        _ssd_chunk_cumsum_fwd_kernel[(batch * nchunks, nheads)](
+    _fast_call(
+        _ssd_chunk_cumsum_fwd_kernel,
+        slots,
+        0,
+        dev_idx,
+        (batch * nchunks, nheads, 1),
+        (
             dt_in,
             A_c,
             bias_c,
@@ -1771,21 +1849,30 @@ class _Mamba2SSD(torch.autograd.Function):
             chunk_size,
             dt_min,
             dt_max,
-            HAS_DT_BIAS=dt_bias is not None,
-            DT_SOFTPLUS=dt_softplus,
-            ROUND_DT_IN_INPUT_DTYPE=round_dt,
-            HAS_SEQ_IDX=seq_c is not None,
-            Q_PAD=q_pad,
-            num_warps=4,
-        )
+        ),
+        {
+            "HAS_DT_BIAS": dt_bias is not None,
+            "DT_SOFTPLUS": dt_softplus,
+            "ROUND_DT_IN_INPUT_DTYPE": round_dt,
+            "HAS_SEQ_IDX": seq_c is not None,
+            "Q_PAD": q_pad,
+            "num_warps": 4,
+        },
+    )
 
-        block_p = _tile_dim(headdim, 64)
-        block_n = _tile_dim(dstate, 64)
-        block_n_large = _large_block_n(device, dstate)
-        block_k = _tile_dim(chunk_size, 64)
-        chunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
-        grid_cs = (nheads, triton.cdiv(headdim, block_p) * triton.cdiv(dstate, block_n_large), batch * nchunks)
-        _ssd_chunk_state_fwd_kernel[grid_cs](
+    block_p = _tile_dim(headdim, 64)
+    block_n = _tile_dim(dstate, 64)
+    block_n_large = _large_block_n(device, dstate)
+    block_k = _tile_dim(chunk_size, 64)
+    chunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
+    grid_cs = (nheads, triton.cdiv(headdim, block_p) * triton.cdiv(dstate, block_n_large), batch * nchunks)
+    _fast_call(
+        _ssd_chunk_state_fwd_kernel,
+        slots,
+        1,
+        dev_idx,
+        grid_cs,
+        (
             x,
             B_in,
             dt_out,
@@ -1817,28 +1904,37 @@ class _Mamba2SSD(torch.autograd.Function):
             headdim,
             dstate,
             heads_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=dot_mode,
-            BLOCK_P=block_p,
-            BLOCK_N=block_n_large,
-            BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=_bwd_stages(device, dot_mode, heavy=False),
-        )
+        ),
+        {
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": dot_mode,
+            "BLOCK_P": block_p,
+            "BLOCK_N": block_n_large,
+            "BLOCK_K": block_k,
+            "num_warps": 4,
+            "num_stages": _bwd_stages(device, dot_mode, heavy=False),
+        },
+    )
 
-        dim_pn = headdim * dstate
-        block_pn = min(512, triton.next_power_of_2(dim_pn))
-        states_in = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
-        final_states = torch.empty((batch, nheads, headdim, dstate), device=device, dtype=torch.float32)
-        cs_flat = chunk_states.view(batch, nchunks, nheads, dim_pn)
-        si_flat = states_in.view(batch, nchunks, nheads, dim_pn)
-        fs_flat = final_states.view(batch, nheads, dim_pn)
-        init_flat = init_c.view(batch, nheads, dim_pn) if init_c is not None else fs_flat
-        s_ib, s_ih, s_ipn = (
-            (init_flat.stride(0), init_flat.stride(1), init_flat.stride(2)) if init_c is not None else (0, 0, 0)
-        )
+    dim_pn = headdim * dstate
+    block_pn = min(512, triton.next_power_of_2(dim_pn))
+    states_in = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=states_dtype)
+    final_states = torch.empty((batch, nheads, headdim, dstate), device=device, dtype=torch.float32)
+    cs_flat = chunk_states.view(batch, nchunks, nheads, dim_pn)
+    si_flat = states_in.view(batch, nchunks, nheads, dim_pn)
+    fs_flat = final_states.view(batch, nheads, dim_pn)
+    init_flat = init_c.view(batch, nheads, dim_pn) if init_c is not None else fs_flat
+    s_ib, s_ih, s_ipn = (
+        (init_flat.stride(0), init_flat.stride(1), init_flat.stride(2)) if init_c is not None else (0, 0, 0)
+    )
 
-        _ssd_state_passing_fwd_kernel[(batch, nheads, triton.cdiv(dim_pn, block_pn))](
+    _fast_call(
+        _ssd_state_passing_fwd_kernel,
+        slots,
+        2,
+        dev_idx,
+        (batch, nheads, triton.cdiv(dim_pn, block_pn)),
+        (
             cs_flat,
             dA_cumsum,
             init_flat,
@@ -1869,24 +1965,35 @@ class _Mamba2SSD(torch.autograd.Function):
             nchunks,
             chunk_size,
             dim_pn,
-            HAS_INIT=init_c is not None,
-            HAS_SEQ_IDX=seq_c is not None,
-            BLOCK_PN=block_pn,
-            num_warps=4,
-        )
-        del chunk_states, cs_flat
+        ),
+        {
+            "HAS_INIT": init_c is not None,
+            "HAS_SEQ_IDX": seq_c is not None,
+            "BLOCK_PN": block_pn,
+            "num_warps": 4,
+        },
+    )
+    del chunk_states, cs_flat
 
-        cb_group = _launch_ssd_cb_fwd(B_in, C_in, seqlen, nchunks, chunk_size, dstate, dot_mode)
-        h_tile = 2 if heads_per_group % 2 == 0 else 1
-        block_m = _tile_dim(chunk_size, 64)
-        block_s = block_m
-        out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
-        grid_scan = (
-            nheads // h_tile,
-            triton.cdiv(chunk_size, block_m) * triton.cdiv(headdim, block_p),
-            batch * nchunks,
-        )
-        _ssd_chunk_scan_fwd_kernel[grid_scan](
+    cb_group = _launch_ssd_cb_fwd(
+        B_in, C_in, seqlen, nchunks, chunk_size, dstate, dot_mode, slots=slots, slot_idx=3, dev_idx=dev_idx
+    )
+    h_tile = 2 if heads_per_group % 2 == 0 else 1
+    block_m = _tile_dim(chunk_size, 64)
+    block_s = block_m
+    out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
+    grid_scan = (
+        nheads // h_tile,
+        triton.cdiv(chunk_size, block_m) * triton.cdiv(headdim, block_p),
+        batch * nchunks,
+    )
+    _fast_call(
+        _ssd_chunk_scan_fwd_kernel,
+        slots,
+        4,
+        dev_idx,
+        grid_scan,
+        (
             x,
             C_in,
             cb_group,
@@ -1930,20 +2037,30 @@ class _Mamba2SSD(torch.autograd.Function):
             headdim,
             dstate,
             heads_per_group,
-            HAS_D=D is not None,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=dot_mode,
-            H_TILE=h_tile,
-            BLOCK_M=block_m,
-            BLOCK_P=block_p,
-            BLOCK_S=block_s,
-            BLOCK_N=block_n,
-            num_warps=4,
-            num_stages=_bwd_stages(device, dot_mode, heavy=False),
-        )
+        ),
+        {
+            "HAS_D": D is not None,
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": dot_mode,
+            "H_TILE": h_tile,
+            "BLOCK_M": block_m,
+            "BLOCK_P": block_p,
+            "BLOCK_S": block_s,
+            "BLOCK_N": block_n,
+            "num_warps": 4,
+            "num_stages": _bwd_stages(device, dot_mode, heavy=False),
+        },
+    )
+    # Keep cb_group across single-layer GC recompute -> immediate backward (0 steady VRAM, skips 23 GEMMs/step).
+    keep_cb = needs_any_grad and in_backward_pass()
+    saved_cb = cb_group if keep_cb else None
+    if not keep_cb:
         del cb_group
 
-        ctx.save_for_backward(
+    return (
+        out,
+        final_states,
+        (
             x,
             dt_in,
             A_c,
@@ -1955,49 +2072,129 @@ class _Mamba2SSD(torch.autograd.Function):
             dt_out,
             dA_cumsum,
             states_in,
+            saved_cb,
+        ),
+        init_c,
+    )
+
+
+def _ssd_backward_core(
+    x: torch.Tensor,
+    dt_in: torch.Tensor,
+    A_c: torch.Tensor,
+    B_in: torch.Tensor,
+    C_in: torch.Tensor,
+    D_c: torch.Tensor | None,
+    bias_c: torch.Tensor | None,
+    seq_c: torch.Tensor | None,
+    dt_out: torch.Tensor,
+    dA_cumsum: torch.Tensor,
+    states_in: torch.Tensor,
+    saved_cb_group: torch.Tensor | None,
+    dout: torch.Tensor,
+    dfinal: torch.Tensor | None,
+    chunk_size: int,
+    dt_softplus: bool,
+    dt_min: float,
+    dt_max: float,
+    dot_mode: int,
+    need_dA: bool,
+    compute_dD: bool,
+    need_ddt_bias: bool,
+    need_dinit: bool,
+    init_dtype: torch.dtype,
+    *,
+    dx_out: torch.Tensor | None = None,
+    dB_out: torch.Tensor | None = None,
+    dC_out: torch.Tensor | None = None,
+):
+    batch, seqlen, nheads, headdim = x.shape
+    ngroups, dstate = B_in.shape[2], B_in.shape[3]
+    heads_per_group = nheads // ngroups
+    nchunks = math.ceil(seqlen / chunk_size)
+    q_pad = triton.next_power_of_2(chunk_size)
+    round_dt = dt_in.dtype != torch.float32
+    device = x.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+
+    seq_arg = seq_c if seq_c is not None else A_c
+    s_seqb, s_seql = (seq_c.stride(0), seq_c.stride(1)) if seq_c is not None else (0, 0)
+
+    block_p = _tile_dim(headdim, 64)
+    block_n = _tile_dim(dstate, 64)
+    block_n_large = _large_block_n(device, dstate)
+    block_k = _tile_dim(chunk_size, 64)
+
+    dx = dx_out if dx_out is not None else torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
+    dB = (
+        dB_out
+        if dB_out is not None
+        else torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=B_in.dtype)
+    )
+    dC = (
+        dC_out
+        if dC_out is not None
+        else torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=C_in.dtype)
+    )
+
+    # Bit-exact BF16 intermediates under DOT_MODE == 0 (all consumers cast directly to tl.bfloat16 inside _dot_fp32).
+    interm_dtype = torch.bfloat16 if dot_mode == _DOT_BF16 else torch.float32
+    use_fast = (
+        nchunks > 1
+        and dfinal is None
+        and not need_dinit
+        and (nheads & 15) == 0
+        and (headdim & 15) == 0
+        and (dstate & 15) == 0
+        and (chunk_size & 15) == 0
+        and (dt_in.data_ptr() & 15) == 0
+        and dt_in.stride(2) == 1
+        and _tensor4d_aligned16(x)
+        and _tensor4d_aligned16(B_in)
+        and _tensor4d_aligned16(C_in)
+        and _tensor4d_aligned16(dout)
+        and _tensor4d_aligned16(dx)
+        and _tensor4d_aligned16(dB)
+        and _tensor4d_aligned16(dC)
+        and (seq_c is None or (seq_c.data_ptr() & 15) == 0)
+    )
+    slots: list | None = None
+    if use_fast:
+        bwd_key = (
+            dev_idx,
+            x.dtype,
+            dout.dtype,
+            dt_in.dtype,
+            A_c.dtype,
+            D_c.dtype if D_c is not None else None,
+            bias_c.dtype if bias_c is not None else None,
+            states_in.dtype,
+            interm_dtype,
+            seq_c is not None,
+            compute_dD,
+            dt_softplus,
+            dot_mode,
+            nheads,
+            headdim,
+            ngroups,
+            dstate,
+            chunk_size,
         )
-        ctx.chunk_size = chunk_size
-        ctx.dt_softplus = dt_softplus
-        ctx.dt_min = dt_min
-        ctx.dt_max = dt_max
-        ctx.return_final_states = return_final_states
-        ctx.has_init = init_c is not None
-        ctx.init_dtype = init_c.dtype if init_c is not None else torch.float32
-        ctx.dot_mode = dot_mode
+        slots = _BWD_FAST_CACHE.get(bwd_key)
+        if slots is None:
+            slots = [None] * 8
+            _BWD_FAST_CACHE[bwd_key] = slots
 
-        if return_final_states:
-            return out, final_states
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, *grad_outputs):
-        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in = ctx.saved_tensors
-        dout = _ensure_last_contiguous(grad_outputs[0])
-        dfinal = grad_outputs[1].contiguous() if (ctx.return_final_states and grad_outputs[1] is not None) else None
-
-        batch, seqlen, nheads, headdim = x.shape
-        ngroups, dstate = B_in.shape[2], B_in.shape[3]
-        heads_per_group = nheads // ngroups
-        chunk_size = ctx.chunk_size
-        nchunks = math.ceil(seqlen / chunk_size)
-        q_pad = triton.next_power_of_2(chunk_size)
-        dot_mode = ctx.dot_mode
-        round_dt = dt_in.dtype != torch.float32
-        device = x.device
-
-        seq_arg = seq_c if seq_c is not None else A_c
-        s_seqb, s_seql = (seq_c.stride(0), seq_c.stride(1)) if seq_c is not None else (0, 0)
-
-        block_p = _tile_dim(headdim, 64)
-        block_n = _tile_dim(dstate, 64)
-        block_n_large = _large_block_n(device, dstate)
-        block_k = _tile_dim(chunk_size, 64)
-
-        # 1. Incoming state gradient from off-diagonal y_off.
-        dstates_in = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
-        grid_ds = (nheads, triton.cdiv(headdim, block_p) * triton.cdiv(dstate, block_n_large), batch * nchunks)
-        _ssd_bwd_dstates_kernel[grid_ds](
+    # 1. Incoming state gradient from off-diagonal y_off.
+    dstates_in = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
+    grid_ds = (nheads, triton.cdiv(headdim, block_p) * triton.cdiv(dstate, block_n_large), batch * nchunks)
+    _fast_call(
+        _ssd_bwd_dstates_kernel,
+        slots,
+        0,
+        dev_idx,
+        grid_ds,
+        (
             dout,
             C_in,
             dA_cumsum,
@@ -2028,37 +2225,45 @@ class _Mamba2SSD(torch.autograd.Function):
             headdim,
             dstate,
             heads_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=dot_mode,
-            BLOCK_P=block_p,
-            BLOCK_N=block_n_large,
-            BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=_bwd_stages(device, dot_mode, heavy=False),
-        )
+        ),
+        {
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": dot_mode,
+            "BLOCK_P": block_p,
+            "BLOCK_N": block_n_large,
+            "BLOCK_K": block_k,
+            "num_warps": 4,
+            "num_stages": _bwd_stages(device, dot_mode, heavy=False),
+        },
+    )
 
-        # 2. Reverse inter-chunk state passing.
-        dim_pn = headdim * dstate
-        block_pn = min(512, triton.next_power_of_2(dim_pn))
-        num_pn_tiles = triton.cdiv(dim_pn, block_pn)
-        dchunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
-        ddA_pass_partial = torch.empty((batch, nheads, nchunks, num_pn_tiles), device=device, dtype=torch.float32)
-        need_dinit = ctx.has_init and ctx.needs_input_grad[8]
-        dinit_states = (
-            torch.empty((batch, nheads, headdim, dstate), device=device, dtype=torch.float32) if need_dinit else None
-        )
+    # 2. Reverse inter-chunk state passing.
+    dim_pn = headdim * dstate
+    block_pn = min(512, triton.next_power_of_2(dim_pn))
+    num_pn_tiles = triton.cdiv(dim_pn, block_pn)
+    dchunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=interm_dtype)
+    ddA_pass_partial = torch.empty((batch, nheads, nchunks, num_pn_tiles), device=device, dtype=torch.float32)
+    dinit_states = (
+        torch.empty((batch, nheads, headdim, dstate), device=device, dtype=torch.float32) if need_dinit else None
+    )
 
-        si_flat = states_in.view(batch, nchunks, nheads, dim_pn)
-        dsi_flat = dstates_in.view(batch, nchunks, nheads, dim_pn)
-        dcs_flat = dchunk_states.view(batch, nchunks, nheads, dim_pn)
-        df_flat = dfinal.view(batch, nheads, dim_pn) if dfinal is not None else dcs_flat[:, 0]
-        di_flat = dinit_states.view(batch, nheads, dim_pn) if dinit_states is not None else dcs_flat[:, 0]
-        s_dfb, s_dfh, s_dfpn = (
-            (df_flat.stride(0), df_flat.stride(1), df_flat.stride(2)) if dfinal is not None else (0, 0, 0)
-        )
-        s_dib, s_dih, s_dipn = (di_flat.stride(0), di_flat.stride(1), di_flat.stride(2)) if need_dinit else (0, 0, 0)
+    si_flat = states_in.view(batch, nchunks, nheads, dim_pn)
+    dsi_flat = dstates_in.view(batch, nchunks, nheads, dim_pn)
+    dcs_flat = dchunk_states.view(batch, nchunks, nheads, dim_pn)
+    df_flat = dfinal.view(batch, nheads, dim_pn) if dfinal is not None else dcs_flat[:, 0]
+    di_flat = dinit_states.view(batch, nheads, dim_pn) if dinit_states is not None else dcs_flat[:, 0]
+    s_dfb, s_dfh, s_dfpn = (
+        (df_flat.stride(0), df_flat.stride(1), df_flat.stride(2)) if dfinal is not None else (0, 0, 0)
+    )
+    s_dib, s_dih, s_dipn = (di_flat.stride(0), di_flat.stride(1), di_flat.stride(2)) if need_dinit else (0, 0, 0)
 
-        _ssd_state_passing_bwd_kernel[(batch, nheads, num_pn_tiles)](
+    _fast_call(
+        _ssd_state_passing_bwd_kernel,
+        slots,
+        1,
+        dev_idx,
+        (batch, nheads, num_pn_tiles),
+        (
             si_flat,
             dsi_flat,
             dA_cumsum,
@@ -2099,39 +2304,51 @@ class _Mamba2SSD(torch.autograd.Function):
             nchunks,
             chunk_size,
             dim_pn,
-            HAS_DFINAL=dfinal is not None,
-            HAS_DINIT=need_dinit,
-            HAS_SEQ_IDX=seq_c is not None,
-            BLOCK_PN=block_pn,
-            num_warps=4,
-        )
-        del dstates_in, dsi_flat
+        ),
+        {
+            "HAS_DFINAL": dfinal is not None,
+            "HAS_DINIT": need_dinit,
+            "HAS_SEQ_IDX": seq_c is not None,
+            "BLOCK_PN": block_pn,
+            "num_warps": 4,
+        },
+    )
+    del dstates_in, dsi_flat
 
-        # 3a. Recompute group-shared lower-triangular cb_group once for both bwd_dx and bwd_dcb_group.
-        cb_group = _launch_ssd_cb_fwd(B_in, C_in, seqlen, nchunks, chunk_size, dstate, dot_mode)
-
-        # 3b. Fused dx, ddt_from_x, strict chunk-state ddA_cs_neg/ddA_end, and partial dD.
-        block_s = _tile_dim(chunk_size, 64)
-        block_l = block_s
-        num_s_tiles = triton.cdiv(chunk_size, block_s)
-        dx = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
-        ddt_x = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
-        ddA_cs_neg = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
-        ddA_end_partial = torch.empty((batch, nheads, nchunks, num_s_tiles), device=device, dtype=torch.float32)
-        compute_dD = D_c is not None and ctx.needs_input_grad[6]
-        dD_partial = (
-            torch.empty((batch, nchunks, nheads, num_s_tiles), device=device, dtype=torch.float32)
-            if compute_dD
-            else ddA_end_partial
+    # 3a. Reuse cb_group saved from GC recompute when present, otherwise recompute once for bwd_dx + bwd_dcb_group.
+    if saved_cb_group is not None:
+        cb_group = saved_cb_group
+    else:
+        cb_group = _launch_ssd_cb_fwd(
+            B_in, C_in, seqlen, nchunks, chunk_size, dstate, dot_mode, slots=slots, slot_idx=2, dev_idx=dev_idx
         )
-        s_dDb, s_dDk, s_dDh, s_dDt = (
-            (dD_partial.stride(0), dD_partial.stride(1), dD_partial.stride(2), dD_partial.stride(3))
-            if compute_dD
-            else (0, 0, 0, 0)
-        )
-        D_arg = D_c if D_c is not None else A_c
 
-        _ssd_bwd_dx_ddt_dA_dD_kernel[(nheads, num_s_tiles, batch * nchunks)](
+    # 3b. Fused dx, ddt_from_x, strict chunk-state ddA_cs_neg/ddA_end, and partial dD.
+    block_s = _tile_dim(chunk_size, 64)
+    block_l = block_s
+    num_s_tiles = triton.cdiv(chunk_size, block_s)
+    ddt_x = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
+    ddA_cs_neg = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
+    ddA_end_partial = torch.empty((batch, nheads, nchunks, num_s_tiles), device=device, dtype=torch.float32)
+    dD_partial = (
+        torch.empty((batch, nchunks, nheads, num_s_tiles), device=device, dtype=torch.float32)
+        if compute_dD
+        else ddA_end_partial
+    )
+    s_dDb, s_dDk, s_dDh, s_dDt = (
+        (dD_partial.stride(0), dD_partial.stride(1), dD_partial.stride(2), dD_partial.stride(3))
+        if compute_dD
+        else (0, 0, 0, 0)
+    )
+    D_arg = D_c if D_c is not None else A_c
+
+    _fast_call(
+        _ssd_bwd_dx_ddt_dA_dD_kernel,
+        slots,
+        3,
+        dev_idx,
+        (nheads, num_s_tiles, batch * nchunks),
+        (
             x,
             dout,
             B_in,
@@ -2192,33 +2409,42 @@ class _Mamba2SSD(torch.autograd.Function):
             headdim,
             dstate,
             heads_per_group,
-            HAS_D=D_c is not None,
-            COMPUTE_DD=compute_dD,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=dot_mode,
-            SINGLE_P=headdim <= block_p,
-            BLOCK_S=block_s,
-            BLOCK_L=block_l,
-            BLOCK_P=block_p,
-            BLOCK_N=block_n,
-            num_warps=4,
-            num_stages=_bwd_stages(device, dot_mode, heavy=False),
-        )
+        ),
+        {
+            "HAS_D": D_c is not None,
+            "COMPUTE_DD": compute_dD,
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": dot_mode,
+            "SINGLE_P": headdim <= block_p,
+            "BLOCK_S": block_s,
+            "BLOCK_L": block_l,
+            "BLOCK_P": block_p,
+            "BLOCK_N": block_n,
+            "num_warps": 4,
+            "num_stages": _bwd_stages(device, dot_mode, heavy=False),
+        },
+    )
 
-        # 4a. Group-summed lower-triangular dcb_group[b, k, g, q, s] + strict lower-triangular intra-chunk ddA partials.
-        block_q = _tile_dim(chunk_size, 64)
-        num_q_tiles = triton.cdiv(chunk_size, block_q)
-        num_n_tiles = triton.cdiv(dstate, block_n_large)
-        num_lower_tiles = num_q_tiles * (num_q_tiles + 1) // 2
-        do_x_dot_mode = _native_dot_mode(dot_mode, dout.dtype, x.dtype)
-        dcb_group = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
-        ddA_row_partial = torch.empty(
-            (batch, nheads, nchunks, num_q_tiles, chunk_size), device=device, dtype=torch.float32
-        )
-        ddA_col_partial = torch.empty(
-            (batch, nheads, nchunks, num_q_tiles, chunk_size), device=device, dtype=torch.float32
-        )
-        _ssd_bwd_dcb_group_kernel[(num_lower_tiles, ngroups, batch * nchunks)](
+    # 4a. Group-summed lower-triangular dcb_group[b, k, g, q, s] + strict lower-triangular intra-chunk ddA partials.
+    block_q = _tile_dim(chunk_size, 64)
+    num_q_tiles = triton.cdiv(chunk_size, block_q)
+    num_n_tiles = triton.cdiv(dstate, block_n_large)
+    num_lower_tiles = num_q_tiles * (num_q_tiles + 1) // 2
+    do_x_dot_mode = _native_dot_mode(dot_mode, dout.dtype, x.dtype)
+    dcb_group = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=interm_dtype)
+    ddA_row_partial = torch.empty(
+        (batch, nheads, nchunks, num_q_tiles, chunk_size), device=device, dtype=torch.float32
+    )
+    ddA_col_partial = torch.empty(
+        (batch, nheads, nchunks, num_q_tiles, chunk_size), device=device, dtype=torch.float32
+    )
+    _fast_call(
+        _ssd_bwd_dcb_group_kernel,
+        slots,
+        4,
+        dev_idx,
+        (num_lower_tiles, ngroups, batch * nchunks),
+        (
             x,
             dout,
             cb_group,
@@ -2262,26 +2488,33 @@ class _Mamba2SSD(torch.autograd.Function):
             chunk_size,
             headdim,
             heads_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=do_x_dot_mode,
-            SINGLE_P=headdim <= block_p,
-            BLOCK_Q=block_q,
-            BLOCK_S=block_s,
-            BLOCK_P=block_p,
-            num_warps=4,
-            num_stages=_bwd_stages(device, do_x_dot_mode, heavy=False),
-        )
-        del cb_group
+        ),
+        {
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": do_x_dot_mode,
+            "SINGLE_P": headdim <= block_p,
+            "BLOCK_Q": block_q,
+            "BLOCK_S": block_s,
+            "BLOCK_P": block_p,
+            "num_warps": 4,
+            "num_stages": _bwd_stages(device, do_x_dot_mode, heavy=False),
+        },
+    )
+    del cb_group
 
-        # 4b. Split single-accumulator dC (+ off-diagonal ddA partial) and dB kernels reusing dcb_group.
-        dC = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=C_in.dtype)
-        dB = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=B_in.dtype)
-        ddA_off_partial = torch.empty(
-            (batch, nheads, nchunks, num_n_tiles, chunk_size), device=device, dtype=torch.float32
-        )
-        grid_bc = (num_q_tiles * num_n_tiles, ngroups, batch * nchunks)
-        bc_stages = 2 if block_n_large > 64 else _bwd_stages(device, dot_mode, heavy=False)
-        _ssd_bwd_dC_kernel[grid_bc](
+    # 4b. Split single-accumulator dC (+ off-diagonal ddA partial) and dB kernels reusing dcb_group.
+    ddA_off_partial = torch.empty(
+        (batch, nheads, nchunks, num_n_tiles, chunk_size), device=device, dtype=torch.float32
+    )
+    grid_bc = (num_q_tiles * num_n_tiles, ngroups, batch * nchunks)
+    bc_stages = 2 if block_n_large > 64 else _bwd_stages(device, dot_mode, heavy=False)
+    _fast_call(
+        _ssd_bwd_dC_kernel,
+        slots,
+        5,
+        dev_idx,
+        grid_bc,
+        (
             dout,
             B_in,
             C_in,
@@ -2334,17 +2567,26 @@ class _Mamba2SSD(torch.autograd.Function):
             headdim,
             dstate,
             heads_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=dot_mode,
-            SINGLE_P=headdim <= block_p,
-            BLOCK_Q=block_q,
-            BLOCK_S=block_s,
-            BLOCK_P=block_p,
-            BLOCK_N=block_n_large,
-            num_warps=4,
-            num_stages=bc_stages,
-        )
-        _ssd_bwd_dB_kernel[grid_bc](
+        ),
+        {
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": dot_mode,
+            "SINGLE_P": headdim <= block_p,
+            "BLOCK_Q": block_q,
+            "BLOCK_S": block_s,
+            "BLOCK_P": block_p,
+            "BLOCK_N": block_n_large,
+            "num_warps": 4,
+            "num_stages": bc_stages,
+        },
+    )
+    _fast_call(
+        _ssd_bwd_dB_kernel,
+        slots,
+        6,
+        dev_idx,
+        grid_bc,
+        (
             x,
             C_in,
             dt_out,
@@ -2387,31 +2629,42 @@ class _Mamba2SSD(torch.autograd.Function):
             headdim,
             dstate,
             heads_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
-            DOT_MODE=dot_mode,
-            SINGLE_P=headdim <= block_p,
-            BLOCK_Q=block_q,
-            BLOCK_S=block_s,
-            BLOCK_P=block_p,
-            BLOCK_N=block_n_large,
-            num_warps=4,
-            num_stages=bc_stages,
-        )
-        del dcb_group, dchunk_states, dcs_flat
+        ),
+        {
+            "HAS_SEQ_IDX": seq_c is not None,
+            "DOT_MODE": dot_mode,
+            "SINGLE_P": headdim <= block_p,
+            "BLOCK_Q": block_q,
+            "BLOCK_S": block_s,
+            "BLOCK_P": block_p,
+            "BLOCK_N": block_n_large,
+            "num_warps": 4,
+            "num_stages": bc_stages,
+        },
+    )
+    del dcb_group, dchunk_states, dcs_flat
 
-        # 5. Fused FP64 cancellation-free assembly + reverse segmented cumsum for ddA and chain rule to ddt_raw, dA, ddt_bias.
-        ddt_raw = torch.empty((batch, seqlen, nheads), device=device, dtype=dt_in.dtype)
+    # 5. Fused FP64 cancellation-free assembly + reverse segmented cumsum for ddA and chain rule to ddt_raw, dA, ddt_bias.
+    ddt_raw = torch.empty((batch, seqlen, nheads), device=device, dtype=dt_in.dtype)
+    if bias_c is not None:
+        packed_partials = torch.empty((2, batch, nchunks, nheads), device=device, dtype=torch.float32)
+        dA_partial = packed_partials[0]
+        ddt_bias_partial = packed_partials[1]
+    else:
+        packed_partials = None
         dA_partial = torch.empty((batch, nchunks, nheads), device=device, dtype=torch.float32)
-        ddt_bias_partial = (
-            torch.empty((batch, nchunks, nheads), device=device, dtype=torch.float32)
-            if bias_c is not None
-            else dA_partial
-        )
-        bias_arg = bias_c if bias_c is not None else A_c
-        s_pad = max(2, triton.next_power_of_2(num_s_tiles))
-        pn_pad = max(2, triton.next_power_of_2(num_pn_tiles))
+        ddt_bias_partial = dA_partial
+    bias_arg = bias_c if bias_c is not None else A_c
+    s_pad = max(2, triton.next_power_of_2(num_s_tiles))
+    pn_pad = max(2, triton.next_power_of_2(num_pn_tiles))
 
-        _ssd_bwd_ddt_dA_dtbias_kernel[(batch * nchunks, nheads)](
+    _fast_call(
+        _ssd_bwd_ddt_dA_dtbias_kernel,
+        slots,
+        7,
+        dev_idx,
+        (batch * nchunks, nheads, 1),
+        (
             dt_in,
             dt_out,
             A_c,
@@ -2463,33 +2716,147 @@ class _Mamba2SSD(torch.autograd.Function):
             seqlen,
             nchunks,
             chunk_size,
+            dt_min,
+            dt_max,
+        ),
+        {
+            "HAS_DT_BIAS": bias_c is not None,
+            "DT_SOFTPLUS": dt_softplus,
+            "ROUND_DT_IN_INPUT_DTYPE": round_dt,
+            "HAS_SEQ_IDX": seq_c is not None,
+            "Q_PAD": q_pad,
+            "BLOCK_Q": block_q,
+            "NUM_Q_TILES": num_q_tiles,
+            "NUM_N_TILES": num_n_tiles,
+            "NUM_S_TILES": num_s_tiles,
+            "NUM_PN_TILES": num_pn_tiles,
+            "S_PAD": s_pad,
+            "PN_PAD": pn_pad,
+            "num_warps": 4,
+        },
+    )
+    del ddA_cs_neg, ddA_off_partial, ddA_row_partial, ddA_col_partial, ddA_end_partial, ddA_pass_partial
+
+    if packed_partials is not None and need_dA and need_ddt_bias:
+        reduced = packed_partials.sum(dim=(1, 2))
+        dA = reduced[0] if A_c.dtype == torch.float32 else reduced[0].to(A_c.dtype)
+        ddt_bias = reduced[1] if bias_c.dtype == torch.float32 else reduced[1].to(bias_c.dtype)
+    else:
+        dA = dA_partial.sum(dim=(0, 1)).to(A_c.dtype) if need_dA else None
+        ddt_bias = (
+            ddt_bias_partial.sum(dim=(0, 1)).to(bias_c.dtype) if (bias_c is not None and need_ddt_bias) else None
+        )
+    dD = dD_partial.sum(dim=(0, 1, 3)).to(D_c.dtype) if compute_dD else None
+    dinit = dinit_states.to(init_dtype) if dinit_states is not None else None
+    return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit
+
+
+class _Mamba2SSD(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        chunk_size: int,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        initial_states: torch.Tensor | None,
+        dt_softplus: bool,
+        dt_min: float,
+        dt_max: float,
+        return_final_states: bool,
+        seq_idx: torch.Tensor | None,
+        dot_mode: int,
+    ):
+        batch, seqlen, nheads, headdim = hidden_states.shape
+        ngroups = B.shape[2]
+        if nheads % ngroups != 0:
+            raise ValueError(f"nheads ({nheads}) must be divisible by ngroups ({ngroups})")
+        if seq_idx is not None and tuple(seq_idx.shape) != (batch, seqlen):
+            raise ValueError(f"seq_idx shape {tuple(seq_idx.shape)} does not match (batch, seqlen)={(batch, seqlen)}")
+        if seqlen == 0:
+            empty_out = torch.empty(
+                (batch, 0, nheads, headdim), device=hidden_states.device, dtype=hidden_states.dtype
+            )
+            if return_final_states:
+                final = (
+                    initial_states.to(dtype=torch.float32, device=hidden_states.device).clone()
+                    if initial_states is not None
+                    else torch.zeros(
+                        (batch, nheads, headdim, B.shape[3]), device=hidden_states.device, dtype=torch.float32
+                    )
+                )
+                return empty_out, final
+            return empty_out
+
+        needs_any_grad = any(ctx.needs_input_grad)
+        out, final_states, saved, init_c = _ssd_forward_core(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            initial_states,
+            dt_softplus,
+            dt_min,
+            dt_max,
+            seq_idx,
+            dot_mode,
+            needs_any_grad,
+        )
+        if needs_any_grad:
+            ctx.save_for_backward(*saved)
+            ctx.chunk_size = chunk_size
+            ctx.dt_softplus = dt_softplus
+            ctx.dt_min = dt_min
+            ctx.dt_max = dt_max
+            ctx.return_final_states = return_final_states
+            ctx.has_init = init_c is not None
+            ctx.init_dtype = init_c.dtype if init_c is not None else torch.float32
+            ctx.dot_mode = dot_mode
+
+        if return_final_states:
+            return out, final_states
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outputs):
+        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in, saved_cb = ctx.saved_tensors
+        dout = _ensure_last_contiguous(grad_outputs[0])
+        dfinal = grad_outputs[1].contiguous() if (ctx.return_final_states and grad_outputs[1] is not None) else None
+        dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit = _ssd_backward_core(
+            x,
+            dt_in,
+            A_c,
+            B_in,
+            C_in,
+            D_c,
+            bias_c,
+            seq_c,
+            dt_out,
+            dA_cumsum,
+            states_in,
+            saved_cb,
+            dout,
+            dfinal,
+            ctx.chunk_size,
+            ctx.dt_softplus,
             ctx.dt_min,
             ctx.dt_max,
-            HAS_DT_BIAS=bias_c is not None,
-            DT_SOFTPLUS=ctx.dt_softplus,
-            ROUND_DT_IN_INPUT_DTYPE=round_dt,
-            HAS_SEQ_IDX=seq_c is not None,
-            Q_PAD=q_pad,
-            BLOCK_Q=block_q,
-            NUM_Q_TILES=num_q_tiles,
-            NUM_N_TILES=num_n_tiles,
-            NUM_S_TILES=num_s_tiles,
-            NUM_PN_TILES=num_pn_tiles,
-            S_PAD=s_pad,
-            PN_PAD=pn_pad,
-            num_warps=4,
+            ctx.dot_mode,
+            need_dA=ctx.needs_input_grad[2],
+            compute_dD=D_c is not None and ctx.needs_input_grad[6],
+            need_ddt_bias=bias_c is not None and ctx.needs_input_grad[7],
+            need_dinit=ctx.has_init and ctx.needs_input_grad[8],
+            init_dtype=ctx.init_dtype,
         )
-        del ddA_cs_neg, ddA_off_partial, ddA_row_partial, ddA_col_partial, ddA_end_partial, ddA_pass_partial
-
-        dA = dA_partial.sum(dim=(0, 1)).to(A_c.dtype) if ctx.needs_input_grad[2] else None
-        dD = dD_partial.sum(dim=(0, 1, 3)).to(D_c.dtype) if compute_dD else None
-        ddt_bias = (
-            ddt_bias_partial.sum(dim=(0, 1)).to(bias_c.dtype)
-            if (bias_c is not None and ctx.needs_input_grad[7])
-            else None
-        )
-        dinit = dinit_states.to(ctx.init_dtype) if dinit_states is not None else None
-
         return (
             dx,
             ddt_raw,
@@ -2501,6 +2868,133 @@ class _Mamba2SSD(torch.autograd.Function):
             ddt_bias,
             dinit,
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _Mamba2SSDPackedXBC(torch.autograd.Function):
+    """Fused split + Mamba-2 SSD for packed ``[B, L, H*P + 2*G*N]`` conv1d outputs.
+
+    Writes ``dx``, ``dB``, and ``dC`` directly into strided views of a single ``d_xbc`` buffer during backward,
+    eliminating PyTorch's ``SplitBackward0`` ``torch.cat`` allocation and HBM copy (~20 GB/step at 32k).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        xbc: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        dt_softplus: bool,
+        dt_min: float,
+        dt_max: float,
+        seq_idx: torch.Tensor | None,
+        dot_mode: int,
+    ):
+        batch, seqlen, total_dim = xbc.shape
+        d_inner = nheads * headdim
+        gn = ngroups * dstate
+        if total_dim != d_inner + 2 * gn:
+            raise ValueError(f"packed xbc width {total_dim} != {d_inner + 2 * gn}")
+        if seqlen == 0:
+            return torch.empty((batch, 0, nheads, headdim), device=xbc.device, dtype=xbc.dtype)
+        xbc_c = _ensure_last_contiguous(xbc)
+        x = xbc_c[..., :d_inner].view(batch, seqlen, nheads, headdim)
+        B = xbc_c[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate)
+        C = xbc_c[..., d_inner + gn :].view(batch, seqlen, ngroups, dstate)
+        needs_any_grad = any(ctx.needs_input_grad)
+        out, _final, saved, _init = _ssd_forward_core(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            None,
+            dt_softplus,
+            dt_min,
+            dt_max,
+            seq_idx,
+            dot_mode,
+            needs_any_grad,
+        )
+        if needs_any_grad:
+            ctx.save_for_backward(*saved)
+            ctx.chunk_size = chunk_size
+            ctx.dt_softplus = dt_softplus
+            ctx.dt_min = dt_min
+            ctx.dt_max = dt_max
+            ctx.dot_mode = dot_mode
+            ctx.xbc_shape = xbc_c.shape
+            ctx.xbc_dtype = xbc_c.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in, saved_cb = ctx.saved_tensors
+        dout = _ensure_last_contiguous(grad_output)
+        batch, seqlen, nheads, headdim = x.shape
+        ngroups, dstate = B_in.shape[2], B_in.shape[3]
+        d_inner = nheads * headdim
+        gn = ngroups * dstate
+        d_xbc = torch.empty(ctx.xbc_shape, device=x.device, dtype=ctx.xbc_dtype)
+        dx_view = d_xbc[..., :d_inner].view(batch, seqlen, nheads, headdim)
+        dB_view = d_xbc[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate)
+        dC_view = d_xbc[..., d_inner + gn :].view(batch, seqlen, ngroups, dstate)
+        _, ddt_raw, dA, _, _, dD, ddt_bias, _ = _ssd_backward_core(
+            x,
+            dt_in,
+            A_c,
+            B_in,
+            C_in,
+            D_c,
+            bias_c,
+            seq_c,
+            dt_out,
+            dA_cumsum,
+            states_in,
+            saved_cb,
+            dout,
+            None,
+            ctx.chunk_size,
+            ctx.dt_softplus,
+            ctx.dt_min,
+            ctx.dt_max,
+            ctx.dot_mode,
+            need_dA=ctx.needs_input_grad[2],
+            compute_dD=D_c is not None and ctx.needs_input_grad[8],
+            need_ddt_bias=bias_c is not None and ctx.needs_input_grad[9],
+            need_dinit=False,
+            init_dtype=torch.float32,
+            dx_out=dx_view,
+            dB_out=dB_view,
+            dC_out=dC_view,
+        )
+        return (
+            d_xbc,
+            ddt_raw,
+            dA,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dD,
+            ddt_bias,
             None,
             None,
             None,
@@ -2546,6 +3040,43 @@ def mamba2_ssd_chunk_scan(
     )
 
 
+def mamba2_ssd_chunk_scan_packed_xbc(
+    xbc: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    nheads: int,
+    headdim: int,
+    ngroups: int,
+    dstate: int,
+    chunk_size: int,
+    D: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, float("inf")),
+    seq_idx: torch.Tensor | None = None,
+    precision: str = "auto",
+) -> torch.Tensor:
+    """Packed-XBC Mamba-2 SSD chunk scan avoiding ``SplitBackward0`` ``torch.cat([dx, dB, dC])``."""
+    dot_mode = resolve_mamba2_dot_mode(precision, xbc.dtype)
+    return _Mamba2SSDPackedXBC.apply(
+        xbc,
+        dt,
+        A,
+        nheads,
+        headdim,
+        ngroups,
+        dstate,
+        chunk_size,
+        D,
+        dt_bias,
+        dt_softplus,
+        float(dt_limit[0]),
+        float(dt_limit[1]),
+        seq_idx,
+        dot_mode,
+    )
+
+
 def warm_mamba2_ssd_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -2559,7 +3090,7 @@ def warm_mamba2_ssd_kernels(
     d_requires_grad: bool = True,
     precision: str = "auto",
 ) -> None:
-    """Compile Mamba-2 SSD forward and backward kernels past ==1 chunk specialization. Rank-local."""
+    """Compile Mamba-2 SSD forward (Pass-1 no_grad + Pass-2 grad) and backward kernels past ==1 chunk specialization."""
     seqlen = 2 * chunk_size
     d_dt = d_dtype or dtype
     bias_dt = dt_bias_dtype or dtype
@@ -2572,6 +3103,22 @@ def warm_mamba2_ssd_kernels(
         D = torch.ones(nheads, device=device, dtype=d_dt, requires_grad=d_requires_grad)
         dt_bias = torch.zeros(nheads, device=device, dtype=bias_dt, requires_grad=True)
         seq_idx = torch.zeros(1, seqlen, device=device, dtype=torch.int32) if has_seq_idx else None
+        # Warm Pass-1 no_grad (bf16 states_in when DOT_MODE==0).
+        with torch.no_grad():
+            mamba2_ssd_chunk_scan(
+                x,
+                dt,
+                A,
+                B,
+                C,
+                chunk_size,
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=True,
+                seq_idx=seq_idx,
+                precision=precision,
+            )
+        # Warm Pass-2 grad + backward (fp32 states_in, bf16 dchunk_states/dcb_group when DOT_MODE==0).
         out = mamba2_ssd_chunk_scan(
             x,
             dt,
