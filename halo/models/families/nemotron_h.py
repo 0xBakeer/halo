@@ -625,6 +625,7 @@ def _patch_mamba_mixer() -> None:
                 norm_mod = self.norm
                 if (
                     _causal_conv1d_cuda is not None
+                    and (projected_states.shape[-1] & 15) == 0
                     and self.activation in ("silu", "swish", None)
                     and type(norm_mod) is nemotron_modeling.NemotronHRMSNormGated
                     and getattr(type(norm_mod).forward, _NORM_FORWARD_ATTR, False)
