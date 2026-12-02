@@ -270,8 +270,12 @@ class _GroupedRMSNormGated(torch.autograd.Function):
         orig_shape = x.shape
         x_2d = _as_2d_last_contiguous(x, hidden)
         g_2d = _as_2d_last_contiguous(gate, hidden) if gate is not None else x_2d
-        # Compact a strided view (e.g. a split of in_proj's output) so saved_tensors does not pin projected_states.
-        if gate is not None and g_2d.stride(0) > hidden:
+        needs_bwd = torch.is_grad_enabled() and (
+            x.requires_grad or (gate is not None and gate.requires_grad) or weight.requires_grad
+        )
+        # Compact a strided view (e.g. a split of in_proj's output) only when autograd saves it for backward, so
+        # saved_tensors does not pin projected_states without paying a copy during no_grad / GC pass 1.
+        if needs_bwd and gate is not None and g_2d.stride(0) > hidden:
             g_2d = g_2d.contiguous()
         weight_c = weight.contiguous()
         rows = x_2d.shape[0]

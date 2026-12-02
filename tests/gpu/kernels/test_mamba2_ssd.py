@@ -536,6 +536,50 @@ def check_ssd_extreme_decay_no_cancellation(device: torch.device) -> None:
             assert err <= tol, f"extreme_decay/{precision} {name}: {err:.3e} > {tol:.3e}"
 
 
+def check_ssd_head_tiling_and_tail_chunks(device: torch.device) -> None:
+    """Cover H_TILE=1 (odd heads_per_group) and H_TILE=2 (even) across partial tail chunks (seqlen % chunk_size != 0),
+    reusing NaN-poisoned allocator blocks to prove torch.empty ddA partials never read uninitialized tiles, plus
+    no_grad strided-gate execution in grouped_rms_norm_gated."""
+    # Poison cached allocator blocks with NaNs so any unmasked read from torch.empty partials immediately surfaces.
+    poison = torch.full((4 * 1024 * 1024,), float("nan"), device=device, dtype=torch.float32)
+    del poison
+
+    cases = (
+        ("htile1_hpg1_tail1", 2, 129, 8, 64, 8, 64, 128),
+        ("htile1_hpg3_tail72", 2, 200, 12, 64, 4, 64, 128),
+        ("htile2_hpg4_tail1", 2, 129, 16, 64, 4, 64, 128),
+        ("htile2_hpg4_tail72", 2, 200, 16, 64, 4, 128, 128),
+    )
+    for label, batch, seqlen, nheads, headdim, ngroups, dstate, chunk_size in cases:
+        args = _make_ssd_inputs(
+            device,
+            batch,
+            seqlen,
+            nheads,
+            headdim,
+            ngroups,
+            dstate,
+            torch.float32,
+            seed=_SEED + seqlen + nheads,
+            strided=True,
+        )
+        seq_idx = _seq_idx_from_rows(((65, seqlen - 65), (seqlen,)), device)
+        ref = _run_eager_ref(*args[:5], chunk_size, args[5], args[6], seq_idx=seq_idx)
+        cand = _run_triton(*args[:5], chunk_size, args[5], args[6], seq_idx=seq_idx, precision="ieee")
+        _assert_ssd_close(ref, cand, _FP32_TOL, _FP32_TOL, label)
+
+    # Verify no_grad strided-gate norm path (skips contiguous copy on GC pass 1 / eval) matches contiguous reference.
+    gen = torch.Generator(device=device).manual_seed(_SEED + 101)
+    x = torch.randn(1, 137, 4096, generator=gen, device=device, dtype=torch.bfloat16)
+    proj = torch.randn(1, 137, 10304, generator=gen, device=device, dtype=torch.bfloat16)
+    gate_strided = proj[..., :4096]
+    weight = torch.linspace(0.5, 1.5, 4096, device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        out_strided = grouped_rms_norm_gated(x, gate_strided, weight, 512, 1e-5)
+        out_contig = grouped_rms_norm_gated(x, gate_strided.contiguous(), weight, 512, 1e-5)
+    assert torch.equal(out_strided, out_contig), "no_grad strided gate diverged from contiguous gate"
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba2_ssd", partial_state=False)
 def run(ctx) -> dict:
     device = ctx.device
@@ -547,6 +591,9 @@ def run(ctx) -> dict:
     record_check(checks, "ssd_bf16_lightning_shape", functools.partial(check_ssd_bf16_lightning_shape, device))
     record_check(
         checks, "ssd_extreme_decay_no_cancellation", functools.partial(check_ssd_extreme_decay_no_cancellation, device)
+    )
+    record_check(
+        checks, "ssd_head_tiling_and_tail_chunks", functools.partial(check_ssd_head_tiling_and_tail_chunks, device)
     )
     record_check(checks, "grouped_rms_norm_gated", functools.partial(check_grouped_rms_norm_gated, device))
     record_check(checks, "no_compile_after_warmup", functools.partial(check_no_compile_after_warmup, device))
