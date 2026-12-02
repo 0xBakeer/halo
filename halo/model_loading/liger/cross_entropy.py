@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
 
 import torch
@@ -29,6 +30,12 @@ from halo.models.upstream.upstream_guard import (
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 _FLCE_BWD_ATTR = "_halo_sync_free_flce_backward"
+_FLCE_FWD_ATTR = "_halo_sized_flce_forward"
+_FLCE_HIGH_MEM_BYTES = 100 * 1024**3
+_FLCE_MID_MEM_BYTES = 70 * 1024**3
+_FLCE_HIGH_MEM_BUDGET = 1080 * 1024**2
+_FLCE_MID_MEM_BUDGET = 540 * 1024**2
+_FLCE_MAX_CHUNK_ROWS = 4096
 
 
 @functools.lru_cache(maxsize=1)
@@ -128,10 +135,82 @@ def patch_fused_linear_cross_entropy_backward() -> None:
     liger_flce.fused_linear_cross_entropy_backward = sync_free_flce_backward
 
 
+@functools.lru_cache(maxsize=8)
+def _cuda_total_memory_bytes(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).total_memory)
+
+
+def _resolve_flce_chunk_mem_const(bt: int, hidden: int, vocab: int, elem_bytes: int, total_mem_bytes: int) -> int:
+    """Choose ``chunk_mem_const`` for Liger's ``fused_linear_cross_entropy_forward`` so transient ``[chunk, vocab]``
+    logits stay within a bounded VRAM budget (<=1.05 GiB on >=100 GiB GPUs, <=540 MiB on 70-100 GiB GPUs) instead of
+    splitting into 32 tiny chunks that re-read and re-write ``grad_weight`` 32 times."""
+    if bt <= 0 or hidden <= 0 or vocab <= 0 or elem_bytes <= 0:
+        return 1
+    if total_mem_bytes >= _FLCE_HIGH_MEM_BYTES:
+        budget = _FLCE_HIGH_MEM_BUDGET
+    elif total_mem_bytes >= _FLCE_MID_MEM_BYTES:
+        budget = _FLCE_MID_MEM_BUDGET
+    else:
+        return 1
+    max_rows = min(bt, _FLCE_MAX_CHUNK_ROWS, max(1, budget // (vocab * elem_bytes)))
+    target_cs = bt if max_rows >= bt else (1 << (max_rows.bit_length() - 1))
+    min_chunks = (bt + target_cs - 1) // target_cs
+    if min_chunks <= 1:
+        return max(1, (vocab + hidden - 1) // hidden)
+    cmc = max(1, (vocab - 1) // (hidden * (min_chunks - 1)))
+    while cmc > 1:
+        inc_factor = (vocab + cmc * hidden - 1) // (cmc * hidden)
+        raw_cs = (bt + inc_factor - 1) // inc_factor
+        pow2_cs = 1 << (raw_cs - 1).bit_length()
+        if min(pow2_cs, bt) <= max_rows:
+            break
+        cmc -= 1
+    return cmc
+
+
+def patch_fused_linear_cross_entropy_forward() -> None:
+    """Size Liger's ``fused_linear_cross_entropy_forward`` chunks from GPU memory budget instead of its fixed
+    ``_CHUNK_MEM_CONST = 1`` default, eliminating redundant ``grad_weight`` ``addmm`` HBM passes while keeping loss
+    identical and transient logits <= 1.05 GiB on >=100 GiB GPUs. Idempotent."""
+    original = liger_flce.fused_linear_cross_entropy_forward
+    if getattr(original, _FLCE_FWD_ATTR, False):
+        return
+    sig = inspect.signature(original)
+    if "chunk_mem_const" not in sig.parameters:
+        return
+    default_cmc = sig.parameters["chunk_mem_const"].default
+    cmc_pos = list(sig.parameters).index("chunk_mem_const") - 3
+
+    @functools.wraps(original)
+    def sized_flce_forward(_input, weight, target, *args, **kwargs):
+        if _input.is_cuda and _input.ndim == 2 and weight.ndim == 2:
+            passed_pos = len(args) > cmc_pos
+            cur_cmc = args[cmc_pos] if passed_pos else kwargs.get("chunk_mem_const", default_cmc)
+            if cur_cmc == default_cmc:
+                dev_idx = _input.device.index if _input.device.index is not None else torch.cuda.current_device()
+                cmc = _resolve_flce_chunk_mem_const(
+                    _input.shape[0],
+                    _input.shape[1],
+                    weight.shape[0],
+                    _input.element_size(),
+                    _cuda_total_memory_bytes(dev_idx),
+                )
+                if cmc > 1:
+                    if passed_pos:
+                        args = (*args[:cmc_pos], cmc, *args[cmc_pos + 1 :])
+                    else:
+                        kwargs["chunk_mem_const"] = cmc
+        return original(_input, weight, target, *args, **kwargs)
+
+    setattr(sized_flce_forward, _FLCE_FWD_ATTR, True)
+    liger_flce.fused_linear_cross_entropy_forward = sized_flce_forward
+
+
 def patch_loss_utils_cross_entropy() -> None:
-    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger and remove FLCE's backward sync.
+    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger and optimize FLCE chunking and backward.
     Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    patch_fused_linear_cross_entropy_forward()
     patch_fused_linear_cross_entropy_backward()
 
 

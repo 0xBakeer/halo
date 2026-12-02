@@ -156,5 +156,27 @@ def test_sync_free_flce_backward_patch_scales_without_torch_equal(monkeypatch):
     monkeypatch.setattr(cross_entropy.liger_flce, "fused_linear_cross_entropy_backward", orig)
 
 
+def test_flce_chunk_mem_const_respects_vram_budget():
+    """Dynamic FLCE chunk sizing keeps transient logits within budget across all Nemotron-H sweep lengths."""
+    vocab, hidden, elem_bytes = 131_072, 2688, 2
+    h200_bytes = 141 * 1024**3
+    h100_bytes = 80 * 1024**3
+    small_bytes = 48 * 1024**3
+    for bt in (1024, 2048, 4096, 8192, 16384, 32768, 49152):
+        cmc = cross_entropy._resolve_flce_chunk_mem_const(bt, hidden, vocab, elem_bytes, h200_bytes)
+        inc_factor = (vocab + cmc * hidden - 1) // (cmc * hidden)
+        raw_cs = (bt + inc_factor - 1) // inc_factor
+        cs = min(1 << (raw_cs - 1).bit_length(), bt)
+        assert cs == min(bt, 4096), f"bt={bt}: expected cs={min(bt, 4096)}, got {cs} (cmc={cmc})"
+        assert cs * vocab * elem_bytes <= cross_entropy._FLCE_HIGH_MEM_BUDGET
+
+        cmc_h100 = cross_entropy._resolve_flce_chunk_mem_const(bt, hidden, vocab, elem_bytes, h100_bytes)
+        inc_h100 = (vocab + cmc_h100 * hidden - 1) // (cmc_h100 * hidden)
+        raw_h100 = (bt + inc_h100 - 1) // inc_h100
+        cs_h100 = min(1 << (raw_h100 - 1).bit_length(), bt)
+        assert cs_h100 == min(bt, 2048)
+        assert cross_entropy._resolve_flce_chunk_mem_const(bt, hidden, vocab, elem_bytes, small_bytes) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
