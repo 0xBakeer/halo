@@ -284,6 +284,23 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
 _CONV1D_BWD_STRIDED_DX_OK: bool | None = None
 
 
+def _causal_conv1d_fwd_direct(
+    x_t: torch.Tensor,
+    weight_2d: torch.Tensor,
+    bias: torch.Tensor | None,
+    seq_idx: torch.Tensor | None,
+    silu_activation: bool,
+) -> torch.Tensor:
+    """Run ``causal_conv1d_cuda.causal_conv1d_fwd`` directly into a compact channels-last ``[B, L, C]`` buffer."""
+    assert _causal_conv1d_cuda is not None
+    batch, dim, seqlen = x_t.shape
+    out_blc = torch.empty((batch, seqlen, dim), device=x_t.device, dtype=x_t.dtype)
+    _causal_conv1d_cuda.causal_conv1d_fwd(
+        x_t, weight_2d, bias, seq_idx, None, out_blc.transpose(1, 2), None, silu_activation
+    )
+    return out_blc
+
+
 def _causal_conv1d_bwd_direct(
     x_t: torch.Tensor,
     weight_2d: torch.Tensor,
@@ -293,22 +310,29 @@ def _causal_conv1d_bwd_direct(
     dx_t: torch.Tensor,
     silu_activation: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Run ``causal_conv1d_cuda.causal_conv1d_bwd``, writing directly into strided ``dx_t`` when supported."""
+    """Run ``causal_conv1d_cuda.causal_conv1d_bwd`` in place into strided ``dx_t`` when supported."""
     global _CONV1D_BWD_STRIDED_DX_OK
     assert _causal_conv1d_cuda is not None
+    dweight = torch.zeros_like(weight_2d, dtype=torch.float32)
+    dbias = torch.zeros_like(bias, dtype=torch.float32) if bias is not None else None
     if _CONV1D_BWD_STRIDED_DX_OK is not False:
         try:
-            res = _causal_conv1d_cuda.causal_conv1d_bwd(
-                x_t, weight_2d, bias, dout_t, seq_idx, None, None, dx_t, False, silu_activation
+            _causal_conv1d_cuda.causal_conv1d_bwd(
+                x_t, weight_2d, bias, dout_t, seq_idx, None, None, dx_t, dweight, dbias, None, silu_activation
             )
             _CONV1D_BWD_STRIDED_DX_OK = True
-            return res[0], res[1], res[2]
-        except (RuntimeError, TypeError):
+            return dx_t, dweight, dbias
+        except RuntimeError:
             _CONV1D_BWD_STRIDED_DX_OK = False
-    res = _causal_conv1d_cuda.causal_conv1d_bwd(
-        x_t, weight_2d, bias, dout_t, seq_idx, None, None, None, False, silu_activation
+            dweight.zero_()
+            if dbias is not None:
+                dbias.zero_()
+    batch, dim, seqlen = x_t.shape
+    dx_compact = torch.empty((batch, seqlen, dim), device=x_t.device, dtype=x_t.dtype).transpose(1, 2)
+    _causal_conv1d_cuda.causal_conv1d_bwd(
+        x_t, weight_2d, bias, dout_t, seq_idx, None, None, dx_compact, dweight, dbias, None, silu_activation
     )
-    return res[0], res[1], res[2]
+    return dx_compact, dweight, dbias
 
 
 class _CausalConv1dMamba2SSDNorm(torch.autograd.Function):
@@ -356,15 +380,7 @@ class _CausalConv1dMamba2SSDNorm(torch.autograd.Function):
         if not (conv_w_2d.stride(0) == 1 or conv_w_2d.is_contiguous()):
             conv_w_2d = conv_w_2d.contiguous()
         conv_b_c = conv_bias.contiguous() if conv_bias is not None else None
-        conv_kwargs = {"seq_idx": seq_idx} if seq_idx is not None else {}
-        conv_out = nemotron_modeling.causal_conv1d_fn(
-            xbc_in.transpose(1, 2),
-            conv_w_2d,
-            conv_b_c,
-            activation="silu" if silu_activation else None,
-            **conv_kwargs,
-        ).transpose(1, 2)
-        conv_out_c = conv_out if conv_out.stride(-1) == 1 else conv_out.contiguous()
+        conv_out_c = _causal_conv1d_fwd_direct(xbc_in.transpose(1, 2), conv_w_2d, conv_b_c, seq_idx, silu_activation)
 
         x = conv_out_c[..., :d_inner].view(batch, seqlen, nheads, headdim)
         B = conv_out_c[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate)
