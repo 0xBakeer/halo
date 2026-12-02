@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 _BLOCK_M = 512
 _ROWS = 8
+_BLOCK_1D = 2048
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
 
 
@@ -50,9 +51,41 @@ def is_relu2_activation(act_fn: object) -> bool:
         return False
 
 
-# Unspecialized row count, width, and stride so one compiled binary serves every expert and MLP shape.
-@triton.jit(do_not_specialize=["n_rows", "width", "stride_x"])
+# 1D vectorized fast path for contiguous inputs: one compiled binary per dtype serves every width/row count
+# with 128-bit vectorized loads/stores (pid * BLOCK is statically aligned to BLOCK, avoiding the stride cliff).
+@triton.jit(do_not_specialize=["n_elements"])
 def _relu2_fwd_kernel(
+    x_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    relu = tl.where((x > 0.0) | (x != x), x, 0.0)
+    tl.store(out_ptr + offs, relu * relu, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _relu2_bwd_kernel(
+    x_ptr,
+    dout_ptr,
+    dx_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dx = tl.where((x > 0.0) | (x != x), 2.0 * x * dout, 0.0)
+    tl.store(dx_ptr + offs, dx, mask=mask)
+
+
+# Unspecialized 2D fallback for non-contiguous views.
+@triton.jit(do_not_specialize=["n_rows", "width", "stride_x"])
+def _relu2_fwd_2d_kernel(
     x_ptr,
     out_ptr,
     n_rows,
@@ -74,7 +107,7 @@ def _relu2_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows", "width", "stride_x", "stride_dout"])
-def _relu2_bwd_kernel(
+def _relu2_bwd_2d_kernel(
     x_ptr,
     dout_ptr,
     dx_ptr,
@@ -112,12 +145,21 @@ class _FusedReLU2(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
+        if x.is_contiguous():
+            n_elements = x.numel()
+            out = torch.empty_like(x)
+            if n_elements > 0:
+                grid = (triton.cdiv(n_elements, _BLOCK_1D),)
+                _relu2_fwd_kernel[grid](x, out, n_elements, BLOCK=_BLOCK_1D, num_warps=8)
+            ctx.save_for_backward(x)
+            ctx.shape = shape
+            return out
         x2d = _as_rows(x)
         n_rows, width = x2d.shape
         out = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M))
-            _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), BLOCK_M=_BLOCK_M, ROWS=_ROWS)
+            _relu2_fwd_2d_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), BLOCK_M=_BLOCK_M, ROWS=_ROWS)
         ctx.save_for_backward(x2d)
         ctx.shape = shape
         return out.view(shape)
@@ -125,13 +167,21 @@ class _FusedReLU2(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        (x2d,) = ctx.saved_tensors
+        (saved_x,) = ctx.saved_tensors
+        if saved_x.is_contiguous() and grad_out.is_contiguous():
+            n_elements = saved_x.numel()
+            dx = torch.empty_like(saved_x)
+            if n_elements > 0:
+                grid = (triton.cdiv(n_elements, _BLOCK_1D),)
+                _relu2_bwd_kernel[grid](saved_x, grad_out, dx, n_elements, BLOCK=_BLOCK_1D, num_warps=8)
+            return dx
+        x2d = _as_rows(saved_x)
         n_rows, width = x2d.shape
         dout2d = _as_rows(grad_out)
         dx = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M))
-            _relu2_bwd_kernel[grid](
+            _relu2_bwd_2d_kernel[grid](
                 x2d, dout2d, dx, n_rows, width, x2d.stride(0), dout2d.stride(0), BLOCK_M=_BLOCK_M, ROWS=_ROWS
             )
         return dx.view(ctx.shape)

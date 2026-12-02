@@ -21,6 +21,7 @@ from transformers.models.radio.configuration_radio import RadioConfig
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels import dead_recompute
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
@@ -768,25 +769,70 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
 
 
 def test_dead_tail_recompute_elision_matches_full_recompute(patched, monkeypatch):
-    """Reentrant GC dead-tail skip produces bit-identical gradients across Mamba, Attention, and MoE blocks."""
+    """Reentrant GC dead-tail skip produces bit-identical gradients across Mamba, Attention, and MoE blocks,
+    still fires under FSDP2 infrastructure hooks, and cleanly bails out when a user hook is attached."""
 
-    def _run(skip_flag: str):
+    def _run(skip_flag: str, *, with_fsdp_hooks: bool = False, with_user_hook_layer: int | None = None):
         monkeypatch.setenv("HALO_DEAD_RECOMPUTE_SKIP", skip_flag)
         torch.manual_seed(_SEED)
         model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).train()
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         install_recompute_scopes(model)
+
+        if with_fsdp_hooks:
+
+            def _fsdp_pre(_mod, args, kwargs):
+                return args, kwargs
+
+            def _fsdp_post(_mod, _args, output):
+                return output
+
+            _fsdp_pre.__module__ = "halo.distributed.fsdp"
+            _fsdp_post.__module__ = "torch.distributed.fsdp._fully_shard._fsdp_state"
+            for layer in model.model.layers:
+                layer.register_forward_pre_hook(_fsdp_pre, with_kwargs=True)
+                layer.register_forward_hook(_fsdp_post)
+
+        user_outputs: list[torch.Tensor] = []
+        if with_user_hook_layer is not None:
+            model.model.layers[with_user_hook_layer].register_forward_hook(
+                lambda _m, _a, out: user_outputs.append(out.detach()) or out
+            )
+
+        skip_hits = 0
+        orig_apply = dead_recompute.LinearSkipForward.apply
+
+        def _counting_apply(*args):
+            nonlocal skip_hits
+            skip_hits += 1
+            return orig_apply(*args)
+
+        monkeypatch.setattr(dead_recompute.LinearSkipForward, "apply", staticmethod(_counting_apply))
         ids = _row_ids(16)
         loss = model(input_ids=ids, labels=ids, use_cache=False).loss
         loss.backward()
-        return loss.detach(), {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+        return (
+            loss.detach(),
+            {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None},
+            skip_hits,
+        )
 
-    loss_full, grads_full = _run("0")
-    loss_skip, grads_skip = _run("1")
-    assert torch.equal(loss_skip, loss_full)
-    assert grads_skip.keys() == grads_full.keys()
-    for name in grads_full:
-        assert torch.allclose(grads_skip[name], grads_full[name], atol=1e-6, rtol=1e-5), name
+    loss_full, grads_full, hits_full = _run("0")
+    loss_skip, grads_skip, hits_skip = _run("1")
+    loss_fsdp, grads_fsdp, hits_fsdp = _run("1", with_fsdp_hooks=True)
+    loss_user, grads_user, hits_user = _run("1", with_fsdp_hooks=True, with_user_hook_layer=0)
+
+    assert hits_full == 0
+    assert hits_skip >= 3
+    assert hits_fsdp == hits_skip, f"FSDP2 hooks suppressed dead-tail skip: {hits_fsdp} vs {hits_skip}"
+    assert hits_user == hits_skip - 1, f"User hook on layer 0 should disable skip on that layer only: {hits_user}"
+    for loss_got, grads_got in ((loss_skip, grads_skip), (loss_fsdp, grads_fsdp), (loss_user, grads_user)):
+        assert torch.equal(loss_got, loss_full)
+        assert grads_got.keys() == grads_full.keys()
+        for name in grads_full:
+            assert torch.allclose(grads_got[name], grads_full[name], atol=1e-6, rtol=1e-5), name
+    for buf in dead_recompute._ZERO_SCALARS.values():
+        assert not buf.requires_grad and buf._version == 0
 
 
 if __name__ == "__main__":

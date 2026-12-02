@@ -54,6 +54,17 @@ def check_parity_and_dtypes(device: torch.device) -> None:
             relu2_eager(ref_in).backward(grad.float())
             assert max_abs_rel_err(out_k, out_r) <= tol, f"fwd {dtype} {shape}"
             assert max_abs_rel_err(x_k.grad, ref_in.grad.to(dtype)) <= tol, f"bwd {dtype} {shape}"
+    # Non-contiguous 2D strided fallback parity (both forward and backward).
+    wide = torch.randn(129, 4096, generator=gen, device=device, dtype=torch.bfloat16)
+    gwide = torch.randn(129, 4096, generator=gen, device=device, dtype=torch.bfloat16)
+    x_nc = wide[:, :1856].detach().requires_grad_(True)
+    assert not x_nc.is_contiguous()
+    out_nc = fused_relu2(x_nc)
+    out_nc.backward(gwide[:, :1856])
+    ref_nc = wide[:, :1856].detach().float().requires_grad_(True)
+    relu2_eager(ref_nc).backward(gwide[:, :1856].float())
+    assert max_abs_rel_err(out_nc, relu2_eager(ref_nc.detach()).to(torch.bfloat16)) <= 2e-2
+    assert max_abs_rel_err(x_nc.grad, ref_nc.grad.to(torch.bfloat16)) <= 2e-2
 
 
 def check_nan_and_special_values(device: torch.device) -> None:

@@ -39,8 +39,9 @@ def consume_verified_zero_padded(tensor: torch.Tensor, padded_hidden: int) -> bo
     return True
 
 
-# ``n_src`` (the dispatch's sorted-row count) and ``out_stride`` (hidden or wire-padded hidden) vary across calls.
-@triton.jit(do_not_specialize=["n_src", "out_stride"])
+# ``n_src`` (the dispatch's sorted-row count) varies across calls; keep ``out_stride`` specialized so 16-aligned
+# hidden/wire widths (e.g. 2688 and 2816) share one 128-bit vectorized binary.
+@triton.jit(do_not_specialize=["n_src"])
 def _gather_reduce_kernel(
     src_ptr,
     weight_ptr,
@@ -71,7 +72,7 @@ def _gather_reduce_kernel(
     tl.store(out_ptr + row * out_stride + cols, acc, mask=out_mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "src_stride", "hidden", "padded_hidden"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _pad_rows_kernel(
     src_ptr,
     out_ptr,

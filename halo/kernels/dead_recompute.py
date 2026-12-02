@@ -17,6 +17,8 @@ from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 _TAIL_SKIP_ATTR = "_halo_dead_recompute_tail_skip"
+_FSDP_HOOK_MODULE_PREFIXES = ("torch.distributed.fsdp.", "halo.distributed.fsdp")
+_ZERO_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
 
 def dead_recompute_skip_enabled() -> bool:
@@ -24,10 +26,53 @@ def dead_recompute_skip_enabled() -> bool:
     return env_flag("HALO_DEAD_RECOMPUTE_SKIP", True)
 
 
+def _zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Cached 1-element zero tensor per ``(device, dtype)`` so skipped forward views launch zero memset kernels."""
+    key = (device, dtype)
+    buf = _ZERO_SCALARS.get(key)
+    if buf is None:
+        buf = torch.zeros((1,), device=device, dtype=dtype)
+        _ZERO_SCALARS[key] = buf
+    return buf
+
+
+def _is_fsdp_hook(hook: object) -> bool:
+    """True for PyTorch/Halo FSDP2 infrastructure hooks, which only inspect autograd/unshard state, never values."""
+    cur = hook
+    for _ in range(4):
+        mod = getattr(cur, "__module__", None) or ""
+        if mod.startswith(_FSDP_HOOK_MODULE_PREFIXES):
+            return True
+        owner = getattr(cur, "__self__", None)
+        if owner is not None:
+            owner_mod = getattr(type(owner), "__module__", None) or ""
+            if owner_mod.startswith(_FSDP_HOOK_MODULE_PREFIXES):
+                return True
+        wrapped = getattr(cur, "__wrapped__", None)
+        if wrapped is None or wrapped is cur:
+            break
+        cur = wrapped
+    return False
+
+
 def _has_hooks(module: nn.Module) -> bool:
     return bool(
         module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
     )
+
+
+def has_non_fsdp_hooks(module: nn.Module) -> bool:
+    """True when ``module`` carries any user hook outside FSDP2's forward/backward lifecycle hooks."""
+    for table in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in table.values():
+            if not _is_fsdp_hook(hook):
+                return True
+    return False
 
 
 def can_skip_linear(linear: nn.Module, x: torch.Tensor) -> bool:
@@ -56,7 +101,7 @@ class LinearSkipForward(torch.autograd.Function):
         ctx.save_for_backward(x, weight)
         ctx.has_bias = bias is not None
         out_shape = (*x.shape[:-1], weight.shape[0])
-        return torch.zeros((1,), device=x.device, dtype=x.dtype).expand(out_shape)
+        return _zero_scalar(x.device, x.dtype).expand(out_shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -74,7 +119,7 @@ class AddSkipForward(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, a: torch.Tensor, b: torch.Tensor):
-        return torch.zeros((1,), device=a.device, dtype=a.dtype).expand(a.shape)
+        return _zero_scalar(a.device, a.dtype).expand(a.shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):

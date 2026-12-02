@@ -1728,11 +1728,20 @@ class _Mamba2SSD(torch.autograd.Function):
         dt_in = dt.contiguous() if (dt.stride(-1) != 1 or dt.stride(-2) > nheads) else dt
         B_in = _ensure_last_contiguous(B)
         C_in = _ensure_last_contiguous(C)
-        A_c = A.contiguous()
-        D_c = D.contiguous() if D is not None else A_c
-        bias_c = dt_bias.contiguous() if dt_bias is not None else A_c
-        init_c = initial_states.contiguous() if initial_states is not None else None
-        seq_c = seq_idx.to(torch.int32).contiguous() if seq_idx is not None else None
+        A_c = A if A.is_contiguous() else A.contiguous()
+        D_c = (D if D.is_contiguous() else D.contiguous()) if D is not None else A_c
+        bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else A_c
+        init_c = (
+            (initial_states if initial_states.is_contiguous() else initial_states.contiguous())
+            if initial_states is not None
+            else None
+        )
+        if seq_idx is None:
+            seq_c = None
+        elif seq_idx.dtype == torch.int32 and seq_idx.is_contiguous():
+            seq_c = seq_idx
+        else:
+            seq_c = seq_idx.to(torch.int32).contiguous()
         seq_arg = seq_c if seq_c is not None else A_c
         s_seqb, s_seql = (seq_c.stride(0), seq_c.stride(1)) if seq_c is not None else (0, 0)
         round_dt = dt_in.dtype != torch.float32

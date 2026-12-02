@@ -16,7 +16,12 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag, env_str
-from halo.kernels.dead_recompute import add_or_skip_recompute, attach_tail_linear_skip, dead_recompute_skip_enabled
+from halo.kernels.dead_recompute import (
+    add_or_skip_recompute,
+    attach_tail_linear_skip,
+    dead_recompute_skip_enabled,
+    has_non_fsdp_hooks,
+)
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation, warm_fused_relu2_kernels
 from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, warm_mamba2_ssd_kernels
 from halo.kernels.rms_norm_gated import grouped_rms_norm_gated, warm_grouped_rms_norm_gated_kernels
@@ -441,10 +446,7 @@ def _patch_nemotron_h_block() -> None:
             or cache is not None
             or kwargs.get("past_key_values") is not None
             or use_cache
-            or self._forward_hooks
-            or self._forward_pre_hooks
-            or self._backward_hooks
-            or self._backward_pre_hooks
+            or has_non_fsdp_hooks(self)
             or self.mixer._forward_hooks
             or self.mixer._forward_pre_hooks
             or self.mixer._backward_hooks
@@ -461,16 +463,30 @@ def _patch_nemotron_h_block() -> None:
             )
 
         residual = hidden_states
-        norm_in = hidden_states.to(dtype=self.norm.weight.dtype)
+        norm_dtype = self.norm.weight.dtype
+        norm_in = hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
         hidden_states = self.norm(norm_in)
 
+        cached = getattr(self, "_halo_tail_linears_cache", None)
+        if cached is not None and cached[0] is self.mixer:
+            shared_mod, tail_linears = cached[1], cached[2]
+        else:
+            shared_mod = getattr(self.mixer, "shared_experts", None)
+            tail_linears = tuple(lin for lin in _block_tail_linears(self.mixer) if attach_tail_linear_skip(lin))
+            self._halo_tail_linears_cache = (self.mixer, shared_mod, tail_linears)
+        if shared_mod is not None and (
+            shared_mod._forward_hooks
+            or shared_mod._forward_pre_hooks
+            or shared_mod._backward_hooks
+            or shared_mod._backward_pre_hooks
+        ):
+            tail_linears = tuple(lin for lin in tail_linears if lin is not getattr(shared_mod, "down_proj", None))
         marked: list[int] = []
-        for lin in _block_tail_linears(self.mixer):
-            if attach_tail_linear_skip(lin):
-                lid = id(lin)
-                if lid not in scope.discarded_tail_linears:
-                    scope.discarded_tail_linears.add(lid)
-                    marked.append(lid)
+        for lin in tail_linears:
+            lid = id(lin)
+            if lid not in scope.discarded_tail_linears:
+                scope.discarded_tail_linears.add(lid)
+                marked.append(lid)
         prev_add = scope.discard_tail_add
         scope.discard_tail_add = True
         try:
