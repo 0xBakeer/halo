@@ -61,8 +61,27 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         w = getattr(getattr(self, "gate", None), "weight", None)
         if w is not None and w.is_cuda and w.dtype == torch.bfloat16 and w.ndim == 2:
-            warm_fused_router_linear_kernels(w.device, w.shape[1], w.shape[0])
+            warm_fused_router_linear_kernels(w.device, w.shape[1], w.shape[0], top_k=self.top_k)
         return self._expert_activation(gate_up)
+
+    def _uses_fused_bf16_router(self, flat: torch.Tensor) -> bool:
+        gate = getattr(self, "gate", None)
+        w = getattr(gate, "weight", None)
+        return (
+            gate is not None
+            and not (
+                gate._forward_hooks or gate._forward_pre_hooks or gate._backward_hooks or gate._backward_pre_hooks
+            )
+            and flat.is_cuda
+            and w is not None
+            and w.is_cuda
+            and flat.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+            and flat.ndim == 2
+            and w.ndim == 2
+            and type(flat) is torch.Tensor
+            and type(w) in (torch.Tensor, torch.nn.Parameter)
+        )
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""

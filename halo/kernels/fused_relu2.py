@@ -13,11 +13,15 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.kernels.triton_launch import cuda_device_index, fast_call
 
 logger = logging.getLogger(__name__)
 
 _BLOCK_M = 512
 _ROWS = 8
+_RELU2_KWARGS = {"BLOCK_M": _BLOCK_M, "ROWS": _ROWS}
+_FWD_FAST_CACHE: dict[tuple, list] = {}
+_BWD_FAST_CACHE: dict[tuple, list] = {}
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
 
 
@@ -116,8 +120,23 @@ class _FusedReLU2(torch.autograd.Function):
         n_rows, width = x2d.shape
         out = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
         if n_rows > 0 and width > 0:
-            grid = (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M))
-            _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), BLOCK_M=_BLOCK_M, ROWS=_ROWS)
+            dev_idx = cuda_device_index(x2d.device)
+            slots = None
+            if (x2d.data_ptr() & 15) == 0:
+                key = (dev_idx, x2d.dtype)
+                slots = _FWD_FAST_CACHE.get(key)
+                if slots is None:
+                    slots = [None]
+                    _FWD_FAST_CACHE[key] = slots
+            fast_call(
+                _relu2_fwd_kernel,
+                slots,
+                0,
+                dev_idx,
+                (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M), 1),
+                (x2d, out, n_rows, width, x2d.stride(0)),
+                _RELU2_KWARGS,
+            )
         ctx.save_for_backward(x2d)
         ctx.shape = shape
         return out.view(shape)
@@ -130,9 +149,22 @@ class _FusedReLU2(torch.autograd.Function):
         dout2d = _as_rows(grad_out)
         dx = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
         if n_rows > 0 and width > 0:
-            grid = (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M))
-            _relu2_bwd_kernel[grid](
-                x2d, dout2d, dx, n_rows, width, x2d.stride(0), dout2d.stride(0), BLOCK_M=_BLOCK_M, ROWS=_ROWS
+            dev_idx = cuda_device_index(x2d.device)
+            slots = None
+            if (x2d.data_ptr() & 15) == 0 and (dout2d.data_ptr() & 15) == 0:
+                key = (dev_idx, x2d.dtype, dout2d.dtype)
+                slots = _BWD_FAST_CACHE.get(key)
+                if slots is None:
+                    slots = [None]
+                    _BWD_FAST_CACHE[key] = slots
+            fast_call(
+                _relu2_bwd_kernel,
+                slots,
+                0,
+                dev_idx,
+                (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK_M), 1),
+                (x2d, dout2d, dx, n_rows, width, x2d.stride(0), dout2d.stride(0)),
+                _RELU2_KWARGS,
             )
         return dx.view(ctx.shape)
 

@@ -14,6 +14,7 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag, env_str
 from halo.kernels.dead_recompute import (
@@ -24,11 +25,24 @@ from halo.kernels.dead_recompute import (
 )
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation, warm_fused_relu2_kernels
 from halo.kernels.mamba2_ssd import (
+    _ssd_backward_core,
+    _ssd_forward_core,
     mamba2_ssd_chunk_scan,
     mamba2_ssd_chunk_scan_packed_xbc,
+    resolve_mamba2_dot_mode,
     warm_mamba2_ssd_kernels,
 )
-from halo.kernels.rms_norm_gated import grouped_rms_norm_gated, warm_grouped_rms_norm_gated_kernels
+from halo.kernels.rms_norm_gated import (
+    _grouped_rms_norm_gated_bwd_core,
+    _grouped_rms_norm_gated_fwd_core,
+    grouped_rms_norm_gated,
+    warm_grouped_rms_norm_gated_kernels,
+)
+
+try:
+    import causal_conv1d_cuda as _causal_conv1d_cuda
+except ImportError:
+    _causal_conv1d_cuda = None
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -267,6 +281,293 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+_CONV1D_BWD_STRIDED_DX_OK: bool | None = None
+
+
+def _causal_conv1d_bwd_direct(
+    x_t: torch.Tensor,
+    weight_2d: torch.Tensor,
+    bias: torch.Tensor | None,
+    dout_t: torch.Tensor,
+    seq_idx: torch.Tensor | None,
+    dx_t: torch.Tensor,
+    silu_activation: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run ``causal_conv1d_cuda.causal_conv1d_bwd``, writing directly into strided ``dx_t`` when supported."""
+    global _CONV1D_BWD_STRIDED_DX_OK
+    assert _causal_conv1d_cuda is not None
+    if _CONV1D_BWD_STRIDED_DX_OK is not False:
+        try:
+            res = _causal_conv1d_cuda.causal_conv1d_bwd(
+                x_t, weight_2d, bias, dout_t, seq_idx, None, None, dx_t, False, silu_activation
+            )
+            _CONV1D_BWD_STRIDED_DX_OK = True
+            return res[0], res[1], res[2]
+        except (RuntimeError, TypeError):
+            _CONV1D_BWD_STRIDED_DX_OK = False
+    res = _causal_conv1d_cuda.causal_conv1d_bwd(
+        x_t, weight_2d, bias, dout_t, seq_idx, None, None, None, False, silu_activation
+    )
+    return res[0], res[1], res[2]
+
+
+class _CausalConv1dMamba2SSDNorm(torch.autograd.Function):
+    """Fused autograd boundary for ``split(projected_states) -> causal_conv1d -> Mamba-2 SSD -> grouped gated RMSNorm``.
+
+    Allocates a single ``d_proj`` buffer in backward and writes ``dgate``, ``dx_conv``, and ``ddt`` directly into its
+    slices, eliminating ``SplitBackward0``'s ``torch.cat`` (~31 GB/step at 32k, ~47 GB/step at 49k), ``gate.clone()``
+    (~12 GB/step), and three intermediate autograd nodes. Name retains ``CausalConv1d`` because it runs the CUDA conv
+    kernel directly.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        A_log: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        group_size: int,
+        eps: float,
+        dt_min: float,
+        dt_max: float,
+        dot_mode: int,
+        silu_activation: bool,
+    ) -> torch.Tensor:
+        batch, seqlen, _ = projected_states.shape
+        d_inner = nheads * headdim
+        gn = ngroups * dstate
+        conv_dim = d_inner + 2 * gn
+        proj_c = projected_states if projected_states.stride(-1) == 1 else projected_states.contiguous()
+        gate = proj_c[..., :d_inner]
+        xbc_in = proj_c[..., d_inner : d_inner + conv_dim]
+        dt = proj_c[..., d_inner + conv_dim :]
+
+        conv_w_2d = conv_weight.squeeze(1)
+        if not (conv_w_2d.stride(0) == 1 or conv_w_2d.is_contiguous()):
+            conv_w_2d = conv_w_2d.contiguous()
+        conv_b_c = conv_bias.contiguous() if conv_bias is not None else None
+        conv_kwargs = {"seq_idx": seq_idx} if seq_idx is not None else {}
+        conv_out = nemotron_modeling.causal_conv1d_fn(
+            xbc_in.transpose(1, 2),
+            conv_w_2d,
+            conv_b_c,
+            activation="silu" if silu_activation else None,
+            **conv_kwargs,
+        ).transpose(1, 2)
+        conv_out_c = conv_out if conv_out.stride(-1) == 1 else conv_out.contiguous()
+
+        x = conv_out_c[..., :d_inner].view(batch, seqlen, nheads, headdim)
+        B = conv_out_c[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate)
+        C = conv_out_c[..., d_inner + gn :].view(batch, seqlen, ngroups, dstate)
+        A_c = -torch.exp(A_log.float())
+        needs_any_grad = any(ctx.needs_input_grad[:7])
+        scan_out, _final, ssd_saved, saved_cb, _init = _ssd_forward_core(
+            x,
+            dt,
+            A_c,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            None,
+            True,
+            dt_min,
+            dt_max,
+            seq_idx,
+            dot_mode,
+            needs_any_grad,
+        )
+        normed_2d, rstd, scan_2d, _gate_2d, nw_c = _grouped_rms_norm_gated_fwd_core(
+            scan_out.reshape(batch, seqlen, d_inner),
+            gate,
+            norm_weight,
+            group_size,
+            eps,
+            compact_gate_for_bwd=False,
+        )
+        if needs_any_grad:
+            _x, _dt_in, A_s, _B_in, _C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in = ssd_saved
+            ctx.save_for_backward(
+                proj_c,
+                conv_w_2d,
+                conv_b_c,
+                conv_out_c,
+                A_s,
+                D_c,
+                bias_c,
+                seq_c,
+                dt_out,
+                dA_cumsum,
+                states_in,
+                scan_2d,
+                nw_c,
+                rstd,
+            )
+            ctx._cached_cb_group = saved_cb
+            ctx.meta = (
+                batch,
+                seqlen,
+                nheads,
+                headdim,
+                ngroups,
+                dstate,
+                chunk_size,
+                group_size,
+                dt_min,
+                dt_max,
+                dot_mode,
+                silu_activation,
+                A_log.dtype,
+                conv_weight.shape,
+                conv_weight.dtype,
+                conv_bias.dtype if conv_bias is not None else None,
+            )
+        return normed_2d.view(batch, seqlen, d_inner)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        (
+            proj_c,
+            conv_w_2d,
+            conv_b_c,
+            conv_out_c,
+            A_c,
+            D_c,
+            bias_c,
+            seq_c,
+            dt_out,
+            dA_cumsum,
+            states_in,
+            scan_2d,
+            nw_c,
+            rstd,
+        ) = ctx.saved_tensors
+        saved_cb = getattr(ctx, "_cached_cb_group", None)
+        ctx._cached_cb_group = None
+        (
+            batch,
+            seqlen,
+            nheads,
+            headdim,
+            ngroups,
+            dstate,
+            chunk_size,
+            group_size,
+            dt_min,
+            dt_max,
+            dot_mode,
+            silu_activation,
+            a_log_dtype,
+            conv_w_shape,
+            conv_w_dtype,
+            conv_b_dtype,
+        ) = ctx.meta
+        d_inner = nheads * headdim
+        gn = ngroups * dstate
+        conv_dim = d_inner + 2 * gn
+        rows = batch * seqlen
+
+        d_proj = torch.empty_like(proj_c)
+        dgate_view = d_proj[..., :d_inner].view(rows, d_inner)
+        dscan_2d, _, dnorm_w = _grouped_rms_norm_gated_bwd_core(
+            grad_output,
+            scan_2d,
+            proj_c[..., :d_inner].view(rows, d_inner),
+            nw_c,
+            rstd,
+            group_size,
+            need_dw=ctx.needs_input_grad[6],
+            dgate_out=dgate_view,
+        )
+
+        d_xbc = torch.empty_like(conv_out_c)
+        dx_view = d_xbc[..., :d_inner].view(batch, seqlen, nheads, headdim)
+        dB_view = d_xbc[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate)
+        dC_view = d_xbc[..., d_inner + gn :].view(batch, seqlen, ngroups, dstate)
+        ddt_view = d_proj[..., d_inner + conv_dim :]
+
+        _, _, dA_log, _, _, dD, ddt_bias, _ = _ssd_backward_core(
+            conv_out_c[..., :d_inner].view(batch, seqlen, nheads, headdim),
+            proj_c[..., d_inner + conv_dim :],
+            A_c,
+            conv_out_c[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate),
+            conv_out_c[..., d_inner + gn :].view(batch, seqlen, ngroups, dstate),
+            D_c,
+            bias_c,
+            seq_c,
+            dt_out,
+            dA_cumsum,
+            states_in,
+            saved_cb,
+            dscan_2d.view(batch, seqlen, nheads, headdim),
+            None,
+            chunk_size,
+            True,
+            dt_min,
+            dt_max,
+            dot_mode,
+            need_dA=ctx.needs_input_grad[3],
+            compute_dD=D_c is not None and ctx.needs_input_grad[4],
+            need_ddt_bias=bias_c is not None and ctx.needs_input_grad[5],
+            need_dinit=False,
+            init_dtype=torch.float32,
+            dx_out=dx_view,
+            dB_out=dB_view,
+            dC_out=dC_view,
+            ddt_out=ddt_view,
+            scale_dA_by_A=True,
+        )
+        if dA_log is not None and dA_log.dtype != a_log_dtype:
+            dA_log = dA_log.to(a_log_dtype)
+
+        xbc_in_t = proj_c[..., d_inner : d_inner + conv_dim].transpose(1, 2)
+        dx_conv_t = d_proj[..., d_inner : d_inner + conv_dim].transpose(1, 2)
+        dx_ret, dconv_w_2d, dconv_b = _causal_conv1d_bwd_direct(
+            xbc_in_t, conv_w_2d, conv_b_c, d_xbc.transpose(1, 2), seq_c, dx_conv_t, silu_activation
+        )
+        if dx_ret.data_ptr() != dx_conv_t.data_ptr():
+            dx_conv_t.copy_(dx_ret)
+        dconv_w = dconv_w_2d.to(conv_w_dtype).view(conv_w_shape) if ctx.needs_input_grad[1] else None
+        dconv_b_out = (
+            dconv_b.to(conv_b_dtype)
+            if (dconv_b is not None and conv_b_dtype is not None and ctx.needs_input_grad[2])
+            else None
+        )
+        return (
+            d_proj if ctx.needs_input_grad[0] else None,
+            dconv_w,
+            dconv_b_out,
+            dA_log,
+            dD,
+            ddt_bias,
+            dnorm_w,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -303,11 +604,50 @@ def _patch_mamba_mixer() -> None:
             if hidden_states.is_cuda and hidden_states.numel() > 0 and hidden_states.dtype in ssd_dtypes:
                 batch_size, seq_len, _ = hidden_states.shape
                 projected_states = self.in_proj(hidden_states)
+                seq_idx = kwargs.get("seq_idx")
+                seq_idx_i32 = _seq_idx_i32(seq_idx) if seq_idx is not None else None
+                norm_mod = self.norm
+                if (
+                    _causal_conv1d_cuda is not None
+                    and self.activation in ("silu", "swish", None)
+                    and type(norm_mod) is nemotron_modeling.NemotronHRMSNormGated
+                    and getattr(type(norm_mod).forward, _NORM_FORWARD_ATTR, False)
+                    and not (
+                        norm_mod._forward_hooks
+                        or norm_mod._forward_pre_hooks
+                        or norm_mod._backward_hooks
+                        or norm_mod._backward_pre_hooks
+                    )
+                ):
+                    dt_min, dt_max = float(self.time_step_limit[0]), float(self.time_step_limit[1])
+                    dot_mode = resolve_mamba2_dot_mode(precision, projected_states.dtype)
+                    with torch.autocast(hidden_states.device.type, enabled=False):
+                        scan_output = _CausalConv1dMamba2SSDNorm.apply(
+                            projected_states,
+                            self.conv1d.weight,
+                            self.conv1d.bias,
+                            self.A_log,
+                            self.D,
+                            self.dt_bias,
+                            norm_mod.weight,
+                            seq_idx_i32,
+                            self.num_heads,
+                            self.head_dim,
+                            self.n_groups,
+                            self.ssm_state_size,
+                            self.chunk_size,
+                            norm_mod.group_size,
+                            float(norm_mod.variance_epsilon),
+                            dt_min,
+                            dt_max,
+                            dot_mode,
+                            self.activation in ("silu", "swish"),
+                        )
+                    return self.out_proj(scan_output)
+
                 gate, hidden_states_B_C, dt = projected_states.split(
                     [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
                 )
-                seq_idx = kwargs.get("seq_idx")
-                seq_idx_i32 = _seq_idx_i32(seq_idx) if seq_idx is not None else None
                 conv_kwargs = {"seq_idx": seq_idx_i32} if seq_idx_i32 is not None else {}
                 conv_out = nemotron_modeling.causal_conv1d_fn(
                     hidden_states_B_C.transpose(1, 2),

@@ -10,9 +10,13 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.triton_launch import cuda_device_index, fast_call
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
+_SCATTER_FAST_CACHE: dict[tuple, list] = {}
+_SORT_FAST_CACHE: dict[tuple, list] = {}
+_SCATTER_KWARGS = {"BLOCK": _BLOCK_SLOTS}
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048
@@ -153,8 +157,23 @@ class _ReplayWeightSort(torch.autograd.Function):
         out = torch.empty(n_valid, dtype=weights_c.dtype, device=weights_c.device)
         if n_valid > 0 and n_slots > 0:
             if weights_c.is_cuda:
-                grid = (triton.cdiv(n_slots, _BLOCK_SLOTS),)
-                _scatter_weights_kernel[grid](weights_c, dest_c, out, n_slots, n_valid, BLOCK=_BLOCK_SLOTS)
+                dev_idx = cuda_device_index(weights_c.device)
+                slots = None
+                if (weights_c.data_ptr() & 15) == 0 and (dest_c.data_ptr() & 15) == 0:
+                    key = (dev_idx, weights_c.dtype, dest_c.dtype)
+                    slots = _SCATTER_FAST_CACHE.get(key)
+                    if slots is None:
+                        slots = [None]
+                        _SCATTER_FAST_CACHE[key] = slots
+                fast_call(
+                    _scatter_weights_kernel,
+                    slots,
+                    0,
+                    dev_idx,
+                    (triton.cdiv(n_slots, _BLOCK_SLOTS), 1, 1),
+                    (weights_c, dest_c, out, n_slots, n_valid),
+                    _SCATTER_KWARGS,
+                )
             else:
                 dest_i64 = dest_c.long()
                 valid = dest_i64 < n_valid
@@ -204,26 +223,48 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+        dev_idx = cuda_device_index(device)
+        slots = None
+        if (experts.data_ptr() & 15) == 0 and (weights.data_ptr() & 15) == 0:
+            key = (dev_idx, experts.dtype, weights.dtype, num_local_experts, top_k)
+            slots = _SORT_FAST_CACHE.get(key)
+            if slots is None:
+                slots = [None, None, None]
+                _SORT_FAST_CACHE[key] = slots
+        fast_call(
+            _histogram_kernel, slots, 0, dev_idx, (n_blocks, 1, 1), (experts, hist, n_rows, num_local_experts), block
+        )
+        fast_call(
+            _scan_kernel,
+            slots,
+            1,
+            dev_idx,
+            (1, 1, 1),
+            (hist, offs, shift, ok, n_blocks, num_local_experts, n_valid),
+            {"E_PAD": e_pad, "CHUNK": max(1, _SCAN_TILE // e_pad)},
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
-            experts,
-            weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
-            num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
+        fast_call(
+            _place_kernel,
+            slots,
+            2,
+            dev_idx,
+            (n_blocks, 1, 1),
+            (
+                experts,
+                weights,
+                shift,
+                dest,
+                sorted_token_idx,
+                sorted_weights,
+                sorted_expert_ids,
+                inv_map,
+                n_rows,
+                num_local_experts,
+                n_valid,
+            ),
+            {"LANE_BITS": _LANE_BITS, **block},
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape

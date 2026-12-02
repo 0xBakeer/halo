@@ -124,19 +124,24 @@ def _launch_flat_chunk(
     else:
         flat, scatter = torch.cat([g.reshape(-1) for g in bucket]), True
     buf = flat.float() if fp32 and flat.dtype != torch.float32 else flat
+    # Under scatter, _finish_flat_chunk copies slices directly from buf into bucket, so drop the transient flat copy.
+    if scatter and buf is not flat:
+        flat = buf
     work = dist.all_reduce(buf, op=op, group=group, async_op=True)
     return _PendingChunk(bucket, flat, buf, work, scatter)
 
 
 def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None:
     pending.work.wait()
-    _scale_and_write_back(pending.buf, pending.flat, divisor)
     if not pending.scatter:
+        _scale_and_write_back(pending.buf, pending.flat, divisor)
         return
+    if divisor is not None:
+        pending.buf.div_(divisor)
     offset = 0
     for g in pending.bucket:
         n = g.numel()
-        g.copy_(pending.flat[offset : offset + n].view_as(g))
+        g.copy_(pending.buf[offset : offset + n].view_as(g))
         offset += n
 
 

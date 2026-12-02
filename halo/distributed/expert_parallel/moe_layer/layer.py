@@ -33,11 +33,12 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_shared_overlap_events: dict[int, torch.cuda.Event] = {}
 
 
 def combine_shared_overlap_enabled() -> bool:
     """Read per call so A/B runs can toggle ``HALO_EP_COMBINE_SHARED_OVERLAP`` without reinstalling."""
-    return env_flag("HALO_EP_COMBINE_SHARED_OVERLAP", False)
+    return env_flag("HALO_EP_COMBINE_SHARED_OVERLAP", True)
 
 
 def _get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
@@ -47,6 +48,15 @@ def _get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
         stream = torch.cuda.Stream(device=idx)
         _shared_overlap_streams[idx] = stream
     return stream
+
+
+def _get_shared_overlap_event(device: torch.device) -> torch.cuda.Event:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    ev = _shared_overlap_events.get(idx)
+    if ev is None:
+        ev = torch.cuda.Event()
+        _shared_overlap_events[idx] = ev
+    return ev
 
 
 def wait_shared_overlap_stream() -> None:
@@ -72,6 +82,8 @@ class _DeterministicSplitInput(torch.autograd.Function):
     def backward(ctx, grad_routed: torch.Tensor | None, grad_shared: torch.Tensor | None):
         cur = torch.cuda.current_stream(ctx.side_stream.device)
         cur.wait_stream(ctx.side_stream)
+        # Ensure standalone loss.backward() callers also wait for side-stream shared-expert weight grads (dw).
+        torch.autograd.Variable._execution_engine.queue_callback(wait_shared_overlap_stream)
         if grad_shared is not None:
             grad_shared.record_stream(cur)
         if grad_routed is None:
@@ -323,6 +335,21 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    def _can_use_combine_shared_overlap(self, tensor: torch.Tensor) -> bool:
+        """True when side-stream shared-expert overlap is safe for this layer and pass."""
+        if not (
+            combine_shared_overlap_enabled() and tensor.is_cuda and self.ep_size > 1 and not _SHARED_OVERLAP_ENABLED
+        ):
+            return False
+        # Non-deferred backward grad hooks fire NCCL all-reduces on the producing stream; keep shared_experts on
+        # current stream so those collectives never interleave concurrently with DeepEP on a separate stream.
+        return not (
+            self.training
+            and torch.is_grad_enabled()
+            and self.ep_config.uses_backward_grad_hooks
+            and not getattr(self.ep_config, "defer_dp_grad_hooks", False)
+        )
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -331,6 +358,9 @@ class EPMoELayerBase(
         input_dtype: torch.dtype,
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
+        *,
+        deterministic_split: bool = False,
+        shared_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
         input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
@@ -338,8 +368,9 @@ class EPMoELayerBase(
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
         scope = active_recompute_scope()
-        # Skip side-stream overlap during GC recompute, where dispatch/combine replay without launching collectives.
-        if combine_shared_overlap_enabled() and flat.is_cuda and self.ep_size > 1 and not _SHARED_OVERLAP_ENABLED:
+        grad_enabled = torch.is_grad_enabled()
+        can_overlap = self._can_use_combine_shared_overlap(flat) and (not grad_enabled or deterministic_split)
+        if can_overlap:
             side = _get_shared_overlap_stream(flat.device)
             current = torch.cuda.current_stream(flat.device)
             if scope is not None and scope.is_recompute:
@@ -347,6 +378,8 @@ class EPMoELayerBase(
                 # stream (overlapping DeepEP combine_backward/dispatch_backward) while _DeterministicSplitInput joins
                 # grad_routed + grad_shared deterministically on current stream.
                 side.wait_stream(current)
+                if shared_input is not None:
+                    shared_input.record_stream(side)
                 with torch.cuda.stream(side):
                     shared = shared_fn()
                 routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
@@ -356,8 +389,10 @@ class EPMoELayerBase(
 
             # Pass 1 (non-recompute): launch combine FIRST (14 SMs) on current stream, then immediately schedule
             # shared_fn() onto the side stream so the remaining SMs hide shared_experts inside the combine barrier wait.
-            ev_in = torch.cuda.Event()
+            ev_in = _get_shared_overlap_event(flat.device)
             ev_in.record(current)
+            if shared_input is not None:
+                shared_input.record_stream(side)
             shared_box: list[torch.Tensor] = []
 
             def _launch_shared_after_combine() -> None:

@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import cuda_device_index
+from halo.kernels.triton_launch import fast_call as _fast_call
 from halo.models.gradient_checkpointing import in_backward_pass
 
 _DOT_BF16 = 0
@@ -1445,6 +1447,7 @@ def _ssd_bwd_dB_kernel(
         "stride_dpb",
         "stride_dph",
         "stride_ob",
+        "stride_ol",
         "stride_pb",
         "seqlen",
         "nchunks",
@@ -1630,28 +1633,54 @@ def _ssd_bwd_ddt_dA_dtbias_kernel(
         tl.store(ddt_bias_partial_ptr + b * stride_pb + k * stride_pk + h * stride_ph, tl.sum(ddt_raw, axis=0))
 
 
+@triton.jit(do_not_specialize=["total_bk", "scale_dA_by_A"])
+def _ssd_bwd_reduce_params_kernel(
+    dA_part_ptr,
+    dbias_part_ptr,
+    dD_part_ptr,
+    A_ptr,
+    dA_out_ptr,
+    dbias_out_ptr,
+    dD_out_ptr,
+    total_bk,
+    nheads,
+    scale_dA_by_A,
+    NUM_S_TILES: tl.constexpr,
+    BLOCK_BK: tl.constexpr,
+    COMPUTE_DA: tl.constexpr,
+    COMPUTE_DBIAS: tl.constexpr,
+    COMPUTE_DD: tl.constexpr,
+):
+    h = tl.program_id(0).to(tl.int64)
+    offs_bk = tl.arange(0, BLOCK_BK).to(tl.int64)
+    acc_a = tl.zeros((BLOCK_BK,), dtype=tl.float32)
+    acc_b = tl.zeros((BLOCK_BK,), dtype=tl.float32)
+    acc_d = tl.zeros((BLOCK_BK,), dtype=tl.float32)
+    for bk0 in range(0, total_bk, BLOCK_BK):
+        bk = bk0 + offs_bk
+        mask = bk < total_bk
+        idx = bk * nheads + h
+        if COMPUTE_DA:
+            acc_a += tl.load(dA_part_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        if COMPUTE_DBIAS:
+            acc_b += tl.load(dbias_part_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        if COMPUTE_DD:
+            base_d = idx * NUM_S_TILES
+            for t in tl.static_range(NUM_S_TILES):
+                acc_d += tl.load(dD_part_ptr + base_d + t, mask=mask, other=0.0).to(tl.float32)
+    if COMPUTE_DA:
+        val_a = tl.sum(acc_a, axis=0)
+        if scale_dA_by_A:
+            val_a = val_a * tl.load(A_ptr + h).to(tl.float32)
+        tl.store(dA_out_ptr + h, val_a.to(dA_out_ptr.dtype.element_ty))
+    if COMPUTE_DBIAS:
+        tl.store(dbias_out_ptr + h, tl.sum(acc_b, axis=0).to(dbias_out_ptr.dtype.element_ty))
+    if COMPUTE_DD:
+        tl.store(dD_out_ptr + h, tl.sum(acc_d, axis=0).to(dD_out_ptr.dtype.element_ty))
+
+
 def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
-
-
-def _fast_call(
-    kernel,
-    slots: list | None,
-    idx: int,
-    dev_idx: int,
-    grid3: tuple[int, int, int],
-    args: tuple,
-    kwargs: dict,
-) -> None:
-    """Invoke a cached Triton ``CompiledKernel`` directly on the hot path; falls back on miss or cache clear."""
-    if slots is not None:
-        ck = slots[idx]
-        if ck is not None and kernel.device_caches[dev_idx][0]:
-            ck[grid3](*args)
-            return
-        slots[idx] = kernel[grid3](*args, **kwargs)
-        return
-    kernel[grid3](*args, **kwargs)
 
 
 def _tensor4d_aligned16(t: torch.Tensor) -> bool:
@@ -1755,8 +1784,12 @@ def _ssd_forward_core(
     q_pad = triton.next_power_of_2(chunk_size)
 
     x = _ensure_last_contiguous(hidden_states)
-    # Compact strided dt views only when backward will save dt (avoids pinning projected_states while skipping Pass-1 copy).
-    dt_in = dt.contiguous() if dt.stride(-1) != 1 or (needs_any_grad and dt.stride(-2) > nheads) else dt
+    # Compact strided dt views only when backward will save dt outside single-layer GC recompute.
+    dt_in = (
+        dt.contiguous()
+        if dt.stride(-1) != 1 or (needs_any_grad and not in_backward_pass() and dt.stride(-2) > nheads)
+        else dt
+    )
     B_in = _ensure_last_contiguous(B)
     C_in = _ensure_last_contiguous(C)
     A_c = A if A.is_contiguous() else A.contiguous()
@@ -2107,6 +2140,8 @@ def _ssd_backward_core(
     dx_out: torch.Tensor | None = None,
     dB_out: torch.Tensor | None = None,
     dC_out: torch.Tensor | None = None,
+    ddt_out: torch.Tensor | None = None,
+    scale_dA_by_A: bool = False,
 ):
     batch, seqlen, nheads, headdim = x.shape
     ngroups, dstate = B_in.shape[2], B_in.shape[3]
@@ -2115,7 +2150,7 @@ def _ssd_backward_core(
     q_pad = triton.next_power_of_2(chunk_size)
     round_dt = dt_in.dtype != torch.float32
     device = x.device
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    dev_idx = cuda_device_index(device)
 
     seq_arg = seq_c if seq_c is not None else A_c
     s_seqb, s_seql = (seq_c.stride(0), seq_c.stride(1)) if seq_c is not None else (0, 0)
@@ -2136,6 +2171,9 @@ def _ssd_backward_core(
         if dC_out is not None
         else torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=C_in.dtype)
     )
+    ddt_raw = (
+        ddt_out if ddt_out is not None else torch.empty((batch, seqlen, nheads), device=device, dtype=dt_in.dtype)
+    )
 
     # Bit-exact BF16 intermediates under DOT_MODE == 0 (all consumers cast directly to tl.bfloat16 inside _dot_fp32).
     interm_dtype = torch.bfloat16 if dot_mode == _DOT_BF16 else torch.float32
@@ -2149,6 +2187,8 @@ def _ssd_backward_core(
         and (chunk_size & 15) == 0
         and (dt_in.data_ptr() & 15) == 0
         and dt_in.stride(2) == 1
+        and (ddt_raw.data_ptr() & 15) == 0
+        and ddt_raw.stride(2) == 1
         and _tensor4d_aligned16(x)
         and _tensor4d_aligned16(B_in)
         and _tensor4d_aligned16(C_in)
@@ -2171,6 +2211,8 @@ def _ssd_backward_core(
             states_in.dtype,
             interm_dtype,
             seq_c is not None,
+            need_dA,
+            need_ddt_bias,
             compute_dD,
             dt_softplus,
             dot_mode,
@@ -2182,7 +2224,7 @@ def _ssd_backward_core(
         )
         slots = _BWD_FAST_CACHE.get(bwd_key)
         if slots is None:
-            slots = [None] * 8
+            slots = [None] * 9
             _BWD_FAST_CACHE[bwd_key] = slots
 
     # 1. Incoming state gradient from off-diagonal y_off.
@@ -2645,7 +2687,6 @@ def _ssd_backward_core(
     del dcb_group, dchunk_states, dcs_flat
 
     # 5. Fused FP64 cancellation-free assembly + reverse segmented cumsum for ddA and chain rule to ddt_raw, dA, ddt_bias.
-    ddt_raw = torch.empty((batch, seqlen, nheads), device=device, dtype=dt_in.dtype)
     if bias_c is not None:
         packed_partials = torch.empty((2, batch, nchunks, nheads), device=device, dtype=torch.float32)
         dA_partial = packed_partials[0]
@@ -2737,16 +2778,42 @@ def _ssd_backward_core(
     )
     del ddA_cs_neg, ddA_off_partial, ddA_row_partial, ddA_col_partial, ddA_end_partial, ddA_pass_partial
 
-    if packed_partials is not None and need_dA and need_ddt_bias:
-        reduced = packed_partials.sum(dim=(1, 2))
-        dA = reduced[0] if A_c.dtype == torch.float32 else reduced[0].to(A_c.dtype)
-        ddt_bias = reduced[1] if bias_c.dtype == torch.float32 else reduced[1].to(bias_c.dtype)
-    else:
-        dA = dA_partial.sum(dim=(0, 1)).to(A_c.dtype) if need_dA else None
-        ddt_bias = (
-            ddt_bias_partial.sum(dim=(0, 1)).to(bias_c.dtype) if (bias_c is not None and need_ddt_bias) else None
+    do_dbias = bias_c is not None and need_ddt_bias
+    if need_dA or do_dbias or compute_dD:
+        dA = torch.empty((nheads,), device=device, dtype=A_c.dtype) if need_dA else None
+        ddt_bias = torch.empty((nheads,), device=device, dtype=bias_c.dtype) if do_dbias else None
+        dD = torch.empty((nheads,), device=device, dtype=D_c.dtype) if compute_dD else None
+        _fast_call(
+            _ssd_bwd_reduce_params_kernel,
+            slots,
+            8,
+            dev_idx,
+            (nheads, 1, 1),
+            (
+                dA_partial,
+                ddt_bias_partial,
+                dD_partial,
+                A_c,
+                dA if dA is not None else dA_partial,
+                ddt_bias if ddt_bias is not None else ddt_bias_partial,
+                dD if dD is not None else dD_partial,
+                batch * nchunks,
+                nheads,
+                int(scale_dA_by_A),
+            ),
+            {
+                "NUM_S_TILES": num_s_tiles,
+                "BLOCK_BK": 64,
+                "COMPUTE_DA": need_dA,
+                "COMPUTE_DBIAS": do_dbias,
+                "COMPUTE_DD": compute_dD,
+                "num_warps": 4,
+            },
         )
-    dD = dD_partial.sum(dim=(0, 1, 3)).to(D_c.dtype) if compute_dD else None
+    else:
+        dA = None
+        ddt_bias = None
+        dD = None
     dinit = dinit_states.to(init_dtype) if dinit_states is not None else None
     return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit
 

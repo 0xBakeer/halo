@@ -410,6 +410,7 @@ def apply_fsdp2_per_layer(
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        unit_firsts: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -422,7 +423,12 @@ def apply_fsdp2_per_layer(
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            unit_firsts.append(unit_layers[0])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        if not reshard_after_forward and len(unit_firsts) > 1:
+            for cur_first, next_first in zip(unit_firsts[:-1], unit_firsts[1:], strict=True):
+                if isinstance(cur_first, FSDPModule) and isinstance(next_first, FSDPModule):
+                    cur_first.set_modules_to_forward_prefetch([next_first])
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():

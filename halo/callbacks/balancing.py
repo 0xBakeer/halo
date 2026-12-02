@@ -419,13 +419,26 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
         # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
+        same_device_dtype = all(
+            r.balancing_biases.device == device and r.balancing_biases.dtype == update.dtype for r in routers
+        )
+        if same_device_dtype and len(routers) > 1:
+            updates = list(update.unbind(0))
             if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
+                torch._foreach_add_([r.balancing_biases[:-1] for r in routers], updates)
+                for router in routers:
+                    router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
             else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+                torch._foreach_add_([r.balancing_biases for r in routers], updates)
+            torch._foreach_zero_([r.expert_load_counter for r in routers])
+        else:
+            for router, upd in zip(routers, update, strict=True):
+                if self.exclude_last_slot:
+                    router.balancing_biases[:-1].add_(upd)
+                    router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
+                else:
+                    router.balancing_biases.add_(upd)
+                router.expert_load_counter.zero_()
 
         if self._first_log:
             if is_global_main_process():

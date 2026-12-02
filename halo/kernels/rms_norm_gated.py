@@ -9,9 +9,14 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import cuda_device_index, fast_call
+from halo.models.gradient_checkpointing import in_backward_pass
+
 _MAX_BLOCK = 1024
 _DWEIGHT_SPLITS = 128
 _FWD_ROWS_PER_CTA = 4
+_FWD_FAST_CACHE: dict[tuple, list] = {}
+_BWD_FAST_CACHE: dict[tuple, list] = {}
 
 
 def _group_block(group_size: int) -> int:
@@ -328,105 +333,164 @@ def _as_2d_last_contiguous(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
         return tensor.contiguous().view(-1, hidden)
 
 
-class _GroupedRMSNormGated(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        gate: torch.Tensor | None,
-        weight: torch.Tensor,
-        group_size: int,
-        eps: float,
-    ) -> torch.Tensor:
-        hidden = weight.numel()
-        if group_size < 1 or hidden % group_size != 0:
-            raise ValueError(f"hidden size {hidden} does not divide evenly into group_size {group_size}")
-        if x.shape[-1] != hidden:
-            raise ValueError(f"expected last dim {hidden}, got {x.shape[-1]}")
-        if gate is not None and gate.shape != x.shape:
-            raise ValueError(f"gate shape {tuple(gate.shape)} does not match x shape {tuple(x.shape)}")
+def _grouped_rms_norm_gated_fwd_core(
+    x: torch.Tensor,
+    gate: torch.Tensor | None,
+    weight: torch.Tensor,
+    group_size: int,
+    eps: float,
+    *,
+    compact_gate_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    hidden = weight.numel()
+    if group_size < 1 or hidden % group_size != 0:
+        raise ValueError(f"hidden size {hidden} does not divide evenly into group_size {group_size}")
+    if x.shape[-1] != hidden:
+        raise ValueError(f"expected last dim {hidden}, got {x.shape[-1]}")
+    if gate is not None and gate.shape != x.shape:
+        raise ValueError(f"gate shape {tuple(gate.shape)} does not match x shape {tuple(x.shape)}")
 
-        orig_shape = x.shape
-        x_2d = _as_2d_last_contiguous(x, hidden)
-        g_2d = _as_2d_last_contiguous(gate, hidden) if gate is not None else x_2d
-        # Inside Function.forward torch.is_grad_enabled() is always False; ctx.needs_input_grad reflects the caller.
-        # Compact a strided view (e.g. a split of in_proj's output) only when autograd saves it for backward, so
-        # saved_tensors does not pin projected_states without paying a copy during no_grad / GC pass 1.
-        needs_bwd = any(ctx.needs_input_grad[:3])
-        if needs_bwd and gate is not None and g_2d.stride(0) > hidden:
-            g_2d = g_2d.clone(memory_format=torch.contiguous_format)
-        weight_c = weight.contiguous()
-        rows = x_2d.shape[0]
-        num_groups = hidden // group_size
-        out_dtype = torch.promote_types(weight_c.dtype, x_2d.dtype)
-        out = torch.empty((rows, hidden), device=x_2d.device, dtype=out_dtype)
-        rstd = torch.empty((rows * num_groups,), device=x_2d.device, dtype=torch.float32)
+    x_2d = _as_2d_last_contiguous(x, hidden)
+    g_2d = _as_2d_last_contiguous(gate, hidden) if gate is not None else x_2d
+    if compact_gate_for_bwd and gate is not None and g_2d.stride(0) > hidden:
+        g_2d = g_2d.clone(memory_format=torch.contiguous_format)
+    weight_c = weight.contiguous()
+    rows = x_2d.shape[0]
+    num_groups = hidden // group_size
+    out_dtype = torch.promote_types(weight_c.dtype, x_2d.dtype)
+    out = torch.empty((rows, hidden), device=x_2d.device, dtype=out_dtype)
+    rstd = torch.empty((rows * num_groups,), device=x_2d.device, dtype=torch.float32)
 
-        x_stride = hidden if rows == 1 else x_2d.stride(0)
-        g_stride = hidden if rows == 1 else g_2d.stride(0)
-        o_stride = hidden if rows == 1 else out.stride(0)
-        block = _group_block(group_size)
-        _grouped_rms_norm_gated_fwd_kernel[(triton.cdiv(rows, _FWD_ROWS_PER_CTA), num_groups)](
-            x_2d,
-            g_2d,
-            weight_c,
-            out,
-            rstd,
-            rows,
-            x_stride,
-            g_stride,
-            o_stride,
-            num_groups,
-            group_size,
-            eps,
-            HAS_GATE=gate is not None,
-            CAST_BEFORE_WEIGHT=x_2d.dtype != torch.float32,
-            SINGLE_PASS=group_size <= block,
-            BLOCK=block,
-            ROWS_PER_CTA=_FWD_ROWS_PER_CTA,
-            num_warps=4,
+    x_stride = hidden if rows == 1 else x_2d.stride(0)
+    g_stride = hidden if rows == 1 else g_2d.stride(0)
+    o_stride = hidden if rows == 1 else out.stride(0)
+    block = _group_block(group_size)
+    has_gate = gate is not None
+    dev_idx = cuda_device_index(x_2d.device)
+    slots = None
+    if (
+        (x_2d.data_ptr() & 15) == 0
+        and (g_2d.data_ptr() & 15) == 0
+        and (weight_c.data_ptr() & 15) == 0
+        and (x_stride & 15) == 0
+        and (g_stride & 15) == 0
+        and (o_stride & 15) == 0
+        and x_stride != 1
+        and g_stride != 1
+        and o_stride != 1
+    ):
+        key = (dev_idx, x_2d.dtype, g_2d.dtype, weight_c.dtype, out_dtype, has_gate, num_groups, group_size, block)
+        slots = _FWD_FAST_CACHE.get(key)
+        if slots is None:
+            slots = [None]
+            _FWD_FAST_CACHE[key] = slots
+    fast_call(
+        _grouped_rms_norm_gated_fwd_kernel,
+        slots,
+        0,
+        dev_idx,
+        (triton.cdiv(rows, _FWD_ROWS_PER_CTA), num_groups, 1),
+        (x_2d, g_2d, weight_c, out, rstd, rows, x_stride, g_stride, o_stride, num_groups, group_size, eps),
+        {
+            "HAS_GATE": has_gate,
+            "CAST_BEFORE_WEIGHT": x_2d.dtype != torch.float32,
+            "SINGLE_PASS": group_size <= block,
+            "BLOCK": block,
+            "ROWS_PER_CTA": _FWD_ROWS_PER_CTA,
+            "num_warps": 4,
+        },
+    )
+    return out, rstd, x_2d, (g_2d if has_gate else None), weight_c
+
+
+def _grouped_rms_norm_gated_bwd_core(
+    grad_out: torch.Tensor,
+    x_2d: torch.Tensor,
+    g_2d: torch.Tensor | None,
+    weight_c: torch.Tensor,
+    rstd: torch.Tensor,
+    group_size: int,
+    *,
+    need_dw: bool,
+    dgate_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    has_gate = g_2d is not None
+    rows, hidden = x_2d.shape
+    num_groups = hidden // group_size
+
+    dy_2d = _as_2d_last_contiguous(grad_out, hidden)
+    dx = torch.empty((rows, hidden), device=x_2d.device, dtype=x_2d.dtype)
+    if has_gate:
+        dgate = (
+            dgate_out if dgate_out is not None else torch.empty((rows, hidden), device=x_2d.device, dtype=g_2d.dtype)
         )
-        ctx.save_for_backward(x_2d, g_2d if gate is not None else None, weight_c, rstd)
-        ctx.orig_shape = orig_shape
-        ctx.group_size = group_size
-        ctx.has_gate = gate is not None
-        return out.view(orig_shape)
+    else:
+        dgate = dx
+    g_arg = g_2d if has_gate else x_2d
 
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x_2d, g_2d, weight_c, rstd = ctx.saved_tensors
-        orig_shape = ctx.orig_shape
-        group_size = ctx.group_size
-        has_gate = ctx.has_gate
-        rows, hidden = x_2d.shape
-        num_groups = hidden // group_size
+    block = _group_block(group_size)
+    single_pass = group_size <= block
+    dweight = None
 
-        dy_2d = _as_2d_last_contiguous(grad_out, hidden)
-        dx = torch.empty((rows, hidden), device=x_2d.device, dtype=x_2d.dtype)
-        dgate = torch.empty((rows, hidden), device=x_2d.device, dtype=g_2d.dtype) if has_gate else dx
-        g_arg = g_2d if has_gate else x_2d
+    dy_stride = hidden if rows == 1 else dy_2d.stride(0)
+    x_stride = hidden if rows == 1 else x_2d.stride(0)
+    g_stride = hidden if rows == 1 else g_arg.stride(0)
+    dx_stride = hidden if rows == 1 else dx.stride(0)
+    dg_stride = hidden if rows == 1 else dgate.stride(0)
 
-        block = _group_block(group_size)
-        single_pass = group_size <= block
-        need_dw = bool(ctx.needs_input_grad[2])
-        dweight = None
-
-        dy_stride = hidden if rows == 1 else dy_2d.stride(0)
-        x_stride = hidden if rows == 1 else x_2d.stride(0)
-        g_stride = hidden if rows == 1 else g_arg.stride(0)
-        dx_stride = hidden if rows == 1 else dx.stride(0)
-        dg_stride = hidden if rows == 1 else dgate.stride(0)
-
-        if single_pass:
-            splits = min(_DWEIGHT_SPLITS, max(1, rows))
-            rows_per_split = triton.cdiv(rows, splits)
-            partial_dw = (
-                torch.empty((splits, hidden), device=x_2d.device, dtype=torch.float32)
-                if need_dw
-                else torch.empty((1,), device=x_2d.device, dtype=torch.float32)
+    if single_pass:
+        splits = min(_DWEIGHT_SPLITS, max(1, rows))
+        rows_per_split = triton.cdiv(rows, splits)
+        partial_dw = (
+            torch.empty((splits, hidden), device=x_2d.device, dtype=torch.float32)
+            if need_dw
+            else torch.empty((1,), device=x_2d.device, dtype=torch.float32)
+        )
+        dev_idx = cuda_device_index(x_2d.device)
+        slots = None
+        if (
+            (dy_2d.data_ptr() & 15) == 0
+            and (x_2d.data_ptr() & 15) == 0
+            and (g_arg.data_ptr() & 15) == 0
+            and (weight_c.data_ptr() & 15) == 0
+            and (dgate.data_ptr() & 15) == 0
+            and (dy_stride & 15) == 0
+            and (x_stride & 15) == 0
+            and (g_stride & 15) == 0
+            and (dx_stride & 15) == 0
+            and (dg_stride & 15) == 0
+            and dy_stride != 1
+            and x_stride != 1
+            and g_stride != 1
+            and dx_stride != 1
+            and dg_stride != 1
+        ):
+            key = (
+                dev_idx,
+                dy_2d.dtype,
+                x_2d.dtype,
+                g_arg.dtype,
+                weight_c.dtype,
+                dx.dtype,
+                dgate.dtype,
+                has_gate,
+                need_dw,
+                hidden,
+                num_groups,
+                group_size,
+                block,
             )
-            _grouped_rms_norm_gated_bwd_dx_dw_kernel[(splits, num_groups)](
+            slots = _BWD_FAST_CACHE.get(key)
+            if slots is None:
+                slots = [None]
+                _BWD_FAST_CACHE[key] = slots
+        fast_call(
+            _grouped_rms_norm_gated_bwd_dx_dw_kernel,
+            slots,
+            0,
+            dev_idx,
+            (splits, num_groups, 1),
+            (
                 dy_2d,
                 x_2d,
                 g_arg,
@@ -445,65 +509,118 @@ class _GroupedRMSNormGated(torch.autograd.Function):
                 hidden,
                 num_groups,
                 group_size,
-                HAS_GATE=has_gate,
-                CAST_BEFORE_WEIGHT=x_2d.dtype != torch.float32,
-                COMPUTE_DW=need_dw,
-                BLOCK=block,
-                num_warps=4,
-            )
-            if need_dw:
-                dweight = partial_dw.sum(dim=0).to(weight_c.dtype).view(weight_c.shape)
-            return dx.view(orig_shape), dgate.view(orig_shape) if has_gate else None, dweight, None, None
+            ),
+            {
+                "HAS_GATE": has_gate,
+                "CAST_BEFORE_WEIGHT": x_2d.dtype != torch.float32,
+                "COMPUTE_DW": need_dw,
+                "BLOCK": block,
+                "num_warps": 4,
+            },
+        )
+        if need_dw:
+            dweight = partial_dw.sum(dim=0).to(weight_c.dtype).view(weight_c.shape)
+        return dx, (dgate if has_gate else None), dweight
 
-        _grouped_rms_norm_gated_bwd_dx_kernel[(rows * num_groups,)](
+    _grouped_rms_norm_gated_bwd_dx_kernel[(rows * num_groups,)](
+        dy_2d,
+        x_2d,
+        g_arg,
+        weight_c,
+        rstd,
+        dx,
+        dgate,
+        dy_2d.stride(0),
+        x_2d.stride(0),
+        g_arg.stride(0),
+        dx.stride(0),
+        dgate.stride(0),
+        num_groups,
+        group_size,
+        HAS_GATE=has_gate,
+        SINGLE_PASS=False,
+        BLOCK=block,
+        num_warps=4,
+    )
+
+    if need_dw:
+        splits = min(_DWEIGHT_SPLITS, max(1, rows))
+        rows_per_split = triton.cdiv(rows, splits)
+        partial_dw = torch.empty((splits, hidden), device=x_2d.device, dtype=torch.float32)
+        block_c = min(256, triton.next_power_of_2(hidden))
+        grid = (splits, triton.cdiv(hidden, block_c))
+        _grouped_rms_norm_gated_bwd_dw_partial_kernel[grid](
             dy_2d,
             x_2d,
             g_arg,
-            weight_c,
             rstd,
-            dx,
-            dgate,
+            partial_dw,
             dy_2d.stride(0),
             x_2d.stride(0),
             g_arg.stride(0),
-            dx.stride(0),
-            dgate.stride(0),
+            rows,
+            hidden,
             num_groups,
             group_size,
+            rows_per_split,
             HAS_GATE=has_gate,
-            SINGLE_PASS=False,
-            BLOCK=block,
+            CAST_BEFORE_WEIGHT=x_2d.dtype != torch.float32,
+            BLOCK_C=block_c,
             num_warps=4,
         )
+        dweight = partial_dw.sum(dim=0).to(weight_c.dtype).view(weight_c.shape)
 
-        if need_dw:
-            splits = min(_DWEIGHT_SPLITS, max(1, rows))
-            rows_per_split = triton.cdiv(rows, splits)
-            partial_dw = torch.empty((splits, hidden), device=x_2d.device, dtype=torch.float32)
-            block_c = min(256, triton.next_power_of_2(hidden))
-            grid = (splits, triton.cdiv(hidden, block_c))
-            _grouped_rms_norm_gated_bwd_dw_partial_kernel[grid](
-                dy_2d,
-                x_2d,
-                g_arg,
-                rstd,
-                partial_dw,
-                dy_2d.stride(0),
-                x_2d.stride(0),
-                g_arg.stride(0),
-                rows,
-                hidden,
-                num_groups,
-                group_size,
-                rows_per_split,
-                HAS_GATE=has_gate,
-                CAST_BEFORE_WEIGHT=x_2d.dtype != torch.float32,
-                BLOCK_C=block_c,
-                num_warps=4,
-            )
-            dweight = partial_dw.sum(dim=0).to(weight_c.dtype).view(weight_c.shape)
+    return dx, (dgate if has_gate else None), dweight
 
-        return dx.view(orig_shape), dgate.view(orig_shape) if has_gate else None, dweight, None, None
+
+class _GroupedRMSNormGated(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        gate: torch.Tensor | None,
+        weight: torch.Tensor,
+        group_size: int,
+        eps: float,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        # Compact a strided view (e.g. a split of in_proj's output) only outside GC recompute, so GC=off saved_tensors
+        # does not pin projected_states across layers without paying a 12+ GB/step copy inside single-layer recompute.
+        needs_bwd = any(ctx.needs_input_grad[:3])
+        out, rstd, x_2d, g_2d, weight_c = _grouped_rms_norm_gated_fwd_core(
+            x,
+            gate,
+            weight,
+            group_size,
+            eps,
+            compact_gate_for_bwd=needs_bwd and not in_backward_pass(),
+        )
+        ctx.save_for_backward(x_2d, g_2d, weight_c, rstd)
+        ctx.orig_shape = orig_shape
+        ctx.group_size = group_size
+        ctx.has_gate = gate is not None
+        return out.view(orig_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, g_2d, weight_c, rstd = ctx.saved_tensors
+        dx, dgate, dweight = _grouped_rms_norm_gated_bwd_core(
+            grad_out,
+            x_2d,
+            g_2d if ctx.has_gate else None,
+            weight_c,
+            rstd,
+            ctx.group_size,
+            need_dw=bool(ctx.needs_input_grad[2]),
+        )
+        return (
+            dx.view(ctx.orig_shape),
+            dgate.view(ctx.orig_shape) if dgate is not None else None,
+            dweight,
+            None,
+            None,
+        )
 
 
 def grouped_rms_norm_gated(

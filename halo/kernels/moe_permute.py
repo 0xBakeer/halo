@@ -8,8 +8,14 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.triton_launch import cuda_device_index, fast_call
 
 _BLOCK_H = 1024
+_PAD_FAST_CACHE: dict[tuple, list] = {}
+_GATHER_FAST_CACHE: dict[tuple, list] = {}
+_UNPERM_BWD_FAST_CACHE: dict[tuple, list] = {}
+_PAD_KWARGS = {"BLOCK_H": _BLOCK_H}
+_UNPERM_BWD_KWARGS = {"BLOCK_H": _BLOCK_H}
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 # Per-device one-shot tag ``(data_ptr, n_rows, padded_hidden)`` for buffers whose tail [hidden:padded_hidden]
@@ -107,8 +113,24 @@ def pad_rows_zero(tensor: torch.Tensor, padded_hidden: int) -> torch.Tensor:
     except RuntimeError:
         src2d = src.contiguous().view(n_rows, hidden)
     out2d = out.view(n_rows, padded_hidden)
-    grid = (n_rows, triton.cdiv(padded_hidden, _BLOCK_H))
-    _pad_rows_kernel[grid](src2d, out2d, n_rows, src2d.stride(0), hidden, padded_hidden, BLOCK_H=_BLOCK_H)
+    dev_idx = cuda_device_index(src2d.device)
+    src_s0 = src2d.stride(0)
+    slots = None
+    if (src2d.data_ptr() & 15) == 0:
+        key = (dev_idx, src2d.dtype, (src_s0 & 15) == 0, src_s0 == 1, hidden, padded_hidden)
+        slots = _PAD_FAST_CACHE.get(key)
+        if slots is None:
+            slots = [None]
+            _PAD_FAST_CACHE[key] = slots
+    fast_call(
+        _pad_rows_kernel,
+        slots,
+        0,
+        dev_idx,
+        (n_rows, triton.cdiv(padded_hidden, _BLOCK_H), 1),
+        (src2d, out2d, n_rows, src_s0, hidden, padded_hidden),
+        _PAD_KWARGS,
+    )
     return out
 
 
@@ -173,18 +195,32 @@ def _gather_reduce(
     if n_out == 0:
         return buf[:, :hidden] if out_stride > hidden else buf
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(out_stride, _BLOCK_H))
-    _gather_reduce_kernel[grid](
-        src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
-        buf,
-        src.shape[0],
-        hidden,
-        out_stride,
-        TOP_K=top_k,
-        HAS_WEIGHT=weight is not None,
-        BLOCK_H=_BLOCK_H,
+    w_arg = weight.contiguous() if weight is not None else src
+    inv_c = inv_map.contiguous()
+    dev_idx = cuda_device_index(src.device)
+    slots = None
+    if (src.data_ptr() & 15) == 0 and (w_arg.data_ptr() & 15) == 0 and (inv_c.data_ptr() & 15) == 0:
+        key = (
+            dev_idx,
+            src.dtype,
+            weight.dtype if weight is not None else None,
+            inv_c.dtype,
+            hidden,
+            out_stride,
+            top_k,
+        )
+        slots = _GATHER_FAST_CACHE.get(key)
+        if slots is None:
+            slots = [None]
+            _GATHER_FAST_CACHE[key] = slots
+    fast_call(
+        _gather_reduce_kernel,
+        slots,
+        0,
+        dev_idx,
+        (n_out, triton.cdiv(out_stride, _BLOCK_H), 1),
+        (src, w_arg, inv_c, buf, src.shape[0], hidden, out_stride),
+        {"TOP_K": top_k, "HAS_WEIGHT": weight is not None, "BLOCK_H": _BLOCK_H},
     )
     if out_stride > hidden:
         _record_zero_padded(buf, out_stride)
@@ -250,18 +286,39 @@ def _weighted_unpermute_backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Ten
     grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
     grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
     if n_sorted:
-        _weighted_unpermute_bwd_kernel[(n_sorted,)](
-            grad_out,
-            # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-            expert_out if ctx.weight_grad else grad_expert,
-            weights,
-            sorted_token_idx,
-            grad_expert,
-            grad_weights,
-            hidden,
-            grad_out.stride(0),
-            int(ctx.weight_grad),
-            BLOCK_H=_BLOCK_H,
+        e_arg = expert_out if ctx.weight_grad else grad_expert
+        dev_idx = cuda_device_index(grad_out.device)
+        slots = None
+        if (
+            (grad_out.data_ptr() & 15) == 0
+            and (e_arg.data_ptr() & 15) == 0
+            and (weights.data_ptr() & 15) == 0
+            and (sorted_token_idx.data_ptr() & 15) == 0
+        ):
+            key = (dev_idx, grad_out.dtype, weights.dtype, sorted_token_idx.dtype, hidden)
+            slots = _UNPERM_BWD_FAST_CACHE.get(key)
+            if slots is None:
+                slots = [None]
+                _UNPERM_BWD_FAST_CACHE[key] = slots
+        fast_call(
+            _weighted_unpermute_bwd_kernel,
+            slots,
+            0,
+            dev_idx,
+            (n_sorted, 1, 1),
+            (
+                grad_out,
+                # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
+                e_arg,
+                weights,
+                sorted_token_idx,
+                grad_expert,
+                grad_weights,
+                hidden,
+                grad_out.stride(0),
+                int(ctx.weight_grad),
+            ),
+            _UNPERM_BWD_KWARGS,
         )
     grad_w = grad_weights.to(weights.dtype) if ctx.weight_grad else None
     return grad_expert, grad_w

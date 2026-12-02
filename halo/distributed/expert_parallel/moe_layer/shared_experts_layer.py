@@ -11,8 +11,8 @@ from halo.distributed.expert_parallel.moe_layer.layer import (
     EPMoELayerBase,
     _DeterministicSplitInput,
     _get_shared_overlap_stream,
-    combine_shared_overlap_enabled,
 )
+from halo.kernels.fused_router_linear import fused_router_linear_enabled, fused_router_selected_recompute
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 
@@ -28,18 +28,30 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
         shared = getattr(self, self._shared_expert_attr, None) is not None
         shared_in = hidden_states
         routed_in = hidden_states
-        if shared and hidden_states.is_cuda and self.ep_size > 1 and combine_shared_overlap_enabled():
-            scope = active_recompute_scope()
-            if scope is not None and scope.is_recompute and hidden_states.requires_grad:
+        did_split = False
+        if shared and self._can_use_combine_shared_overlap(hidden_states):
+            if torch.is_grad_enabled() and hidden_states.requires_grad:
                 routed_in, shared_in = _DeterministicSplitInput.apply(
                     hidden_states, _get_shared_overlap_stream(hidden_states.device)
                 )
+                did_split = True
+            elif not torch.is_grad_enabled():
+                did_split = True
         flat = routed_in.view(-1, orig_shape[-1])
         topk_indices, topk_weights = self._route_hidden_states(flat, **kwargs)
         shared_fn = partial(self._shared_expert_output, shared_in) if shared else None
         idx_i64 = topk_indices if topk_indices.dtype == torch.int64 else topk_indices.long()
         w_f32 = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()
-        return self._dispatch_compute_combine_shared(flat, idx_i64, w_f32, hidden_states.dtype, orig_shape, shared_fn)
+        return self._dispatch_compute_combine_shared(
+            flat,
+            idx_i64,
+            w_f32,
+            hidden_states.dtype,
+            orig_shape,
+            shared_fn,
+            deterministic_split=did_split,
+            shared_input=shared_in,
+        )
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         return self.route_tokens_to_experts(self._router_logits(flat).float())
@@ -128,6 +140,33 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         if self.norm_topk_prob:
             gate_scores = self._renormalize_topk_weights(gate_scores)
         return gate_scores * self.routed_scaling_factor
+
+    def _uses_fused_bf16_router(self, flat: torch.Tensor) -> bool:
+        """Override in subclasses whose ``_router_logits(flat)`` is ``fused_bf16_linear_fp32_out(flat, self.gate.weight)``."""
+        return False
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        scope = active_recompute_scope()
+        if (
+            scope is not None
+            and scope.is_reentrant
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and fused_router_linear_enabled()
+            and self._uses_fused_bf16_router(flat)
+        ):
+            slot = scope.slot(self, "topk")
+            if scope.is_recompute and "selected_logits" in slot:
+                topk_indices = slot["topk_indices"]
+                selected_logits = fused_router_selected_recompute(
+                    flat, self.gate.weight, topk_indices, slot["selected_logits"]
+                )
+                return topk_indices, self._finalize_topk_weights(self._routing_scores(selected_logits))
+            router_logits = self._router_logits(flat).float()
+            topk_indices, topk_weights = self.route_tokens_to_experts(router_logits)
+            if not scope.is_recompute:
+                slot["selected_logits"] = router_logits.gather(1, topk_indices).detach()
+            return topk_indices, topk_weights
+        return self.route_tokens_to_experts(self._router_logits(flat).float())
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones. Under a checkpoint recompute, replays pass 1's
