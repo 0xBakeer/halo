@@ -126,7 +126,12 @@ class GradientSyncMixin:
             # Gated on whether the sweep ran this step, never on max_grad_norm: at max_grad_norm == 0
             # transformers still calls _get_grad_norm -> the clip, which already swept.
             if not same_optimizer_step(getattr(self, "_deferred_sweep_last_step", None), self.state):
-                self._run_deferred_grad_sweep()
+                self._allow_defer_expert_grad_scale = True
+                try:
+                    self._run_deferred_grad_sweep()
+                finally:
+                    self._allow_defer_expert_grad_scale = False
+                    self._deferred_expert_grad_divisor = 1.0
 
         register_grad_sync_step_hook(
             self, "_tp_grad_sync_hook_registered", lambda: self.parallelism_config.is_tp_mode, sync_tp_replicated
@@ -177,11 +182,28 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group: the combine already summed every rank's tokens across experts, so expert grads take only
-            # the divide. Power-of-two divisors have exact binary reciprocals (1/8 = 0.125), so _foreach_mul_ matches
-            # per-tensor div_ bit for bit while collapsing E*P launches into one; other divisors keep per-tensor div_.
+            # the divide. Power-of-two divisors have exact binary reciprocals (1/8 = 0.125): when stepping with
+            # AdamWBF16 through the clip/step hook, defer the divide into the optimizer's grad_scale to skip a full-HBM
+            # pass over the expert shards; otherwise apply _foreach_mul_ / per-tensor div_ in place.
+            self._deferred_expert_grad_divisor = 1.0
             expert_grads = [param.grad for param in expert_params if param.grad is not None]
             if expert_grads:
-                if expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0:
+                pow2 = expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0
+                opt = None
+                if pow2 and getattr(self, "_allow_defer_expert_grad_scale", False):
+                    raw_opt = getattr(self, "optimizer", None)
+                    raw_opt = getattr(raw_opt, "optimizer", raw_opt)
+                    if raw_opt is not None and hasattr(raw_opt, "defer_param_grad_scale"):
+                        stepped = {id(p) for g in raw_opt.param_groups for p in g["params"] if p.grad is not None}
+                        expert_grad_ids = {id(p) for p in expert_params if p.grad is not None}
+                        if expert_grad_ids <= stepped:
+                            opt = raw_opt
+                if opt is not None:
+                    opt.defer_param_grad_scale(
+                        (id(p) for p in expert_params if p.grad is not None), 1.0 / expert_divisor
+                    )
+                    self._deferred_expert_grad_divisor = float(expert_divisor)
+                elif pow2:
                     torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
                 else:
                     for grad in expert_grads:

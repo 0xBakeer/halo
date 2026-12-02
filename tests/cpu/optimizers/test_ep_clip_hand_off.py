@@ -84,6 +84,39 @@ def test_adamw_bf16_takes_the_scale_and_steps_as_if_clipped_first(dtype):
     _assert_steps_match(optimizer, _clip_then_step(AdamWBF16, dtype))
 
 
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16), ids=("fp32", "bf16"))
+@pytest.mark.parametrize("with_clip", (True, False), ids=("clipped", "unclipped"))
+def test_adamw_bf16_defer_param_grad_scale_matches_in_place_pow2_divide(dtype, with_clip):
+    """Deferring a power-of-two expert divisor (1/8) into AdamWBF16 matches in-place _foreach_mul_ + clip bit for bit."""
+    params_ref = _params(dtype, seed=7)
+    params_def = _params(dtype, seed=7)
+    # Mark params[0] and params[2] as expert params requiring 1/8 scaling; params[1] stays unscaled.
+    for idx in (0, 2):
+        params_ref[idx].grad.mul_(0.125)
+    if with_clip:
+        norm = torch.linalg.vector_norm(
+            torch.stack([torch.linalg.vector_norm(p.grad, dtype=torch.float32) for p in params_ref])
+        )
+        coeff = clip_coefficient(MAX_NORM, norm)
+        for p in params_ref:
+            p.grad.mul_(coeff)
+    opt_ref = AdamWBF16(_named(params_ref), lr=1e-2)
+    opt_ref.step()
+
+    opt_def = AdamWBF16(_named(params_def), lr=1e-2)
+    opt_def.defer_param_grad_scale({id(params_def[0]), id(params_def[2])}, 0.125)
+    if with_clip:
+        # Compute norm from unscaled expert grads scaled by (1/8)^2 to match _compute_global_grad_norm.
+        nsq = (
+            torch.linalg.vector_norm(params_def[0].grad, dtype=torch.float32).pow(2)
+            + torch.linalg.vector_norm(params_def[2].grad, dtype=torch.float32).pow(2)
+        ) * (0.125 * 0.125) + torch.linalg.vector_norm(params_def[1].grad, dtype=torch.float32).pow(2)
+        opt_def.defer_grad_scale(clip_coefficient(MAX_NORM, nsq.sqrt()))
+    opt_def.step()
+    assert opt_def._param_grad_scale is None
+    _assert_steps_match(opt_def, opt_ref)
+
+
 @pytest.mark.parametrize("optimizer_cls", (torch.optim.AdamW, torch.optim.SGD))
 def test_another_optimizer_gets_the_gradients_scaled_in_place(optimizer_cls):
     params = _params()

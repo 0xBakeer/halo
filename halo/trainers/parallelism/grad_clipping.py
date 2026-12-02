@@ -97,7 +97,11 @@ class GradientClippingMixin:
 
         def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            self._allow_defer_expert_grad_scale = self._grad_scale_deferring_optimizer(params) is not None
+            try:
+                self._run_deferred_grad_sweep()
+            finally:
+                self._allow_defer_expert_grad_scale = False
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
@@ -189,8 +193,12 @@ class GradientClippingMixin:
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
+        expert_div = getattr(self, "_deferred_expert_grad_divisor", 1.0)
+        self._deferred_expert_grad_divisor = 1.0
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            if expert_div != 1.0:
+                expert_norm_sq = expert_norm_sq * (1.0 / (expert_div * expert_div))
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

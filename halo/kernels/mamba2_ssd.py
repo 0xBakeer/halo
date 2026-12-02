@@ -258,7 +258,7 @@ def _ssd_cb_fwd_kernel(
     tl.store(out_ptrs, cb, mask=q_mask[:, None] & s_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dth", "stride_seqb", "seqlen", "nchunks"])
 def _ssd_chunk_state_fwd_kernel(
     x_ptr,
     B_ptr,
@@ -355,7 +355,7 @@ def _ssd_chunk_state_fwd_kernel(
     tl.store(s_ptrs, acc, mask=p_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dah", "stride_seqb", "seqlen", "nchunks"])
 def _ssd_state_passing_fwd_kernel(
     chunk_states_ptr,
     dA_cumsum_ptr,
@@ -437,7 +437,7 @@ def _ssd_state_passing_fwd_kernel(
     tl.store(final_states_ptr + b * stride_fb + h * stride_fh + offs_pn * stride_fpn, state, mask=pn_mask)
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dth", "stride_seqb", "seqlen", "nchunks"])
 def _ssd_chunk_scan_fwd_kernel(
     x_ptr,
     C_ptr,
@@ -609,7 +609,7 @@ def _ssd_chunk_scan_fwd_kernel(
         tl.store(o_ptrs0 + stride_oh, acc1, mask=m_mask[:, None] & p_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dah", "stride_seqb", "seqlen", "nchunks"])
 def _ssd_bwd_dstates_kernel(
     dout_ptr,
     C_ptr,
@@ -700,7 +700,7 @@ def _ssd_bwd_dstates_kernel(
     tl.store(ds_ptrs, acc, mask=p_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "stride_dpb", "stride_dph", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dah", "stride_seqb", "stride_dpb", "stride_dph", "seqlen", "nchunks"])
 def _ssd_state_passing_bwd_kernel(
     states_in_ptr,
     dstates_in_ptr,
@@ -815,7 +815,9 @@ def _ssd_state_passing_bwd_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "stride_epb", "stride_eph", "stride_dDb", "seqlen", "nchunks"])
+@triton.jit(
+    do_not_specialize=["stride_dth", "stride_seqb", "stride_epb", "stride_eph", "stride_dDb", "seqlen", "nchunks"]
+)
 def _ssd_bwd_dx_ddt_dA_dD_kernel(
     x_ptr,
     dout_ptr,
@@ -1006,7 +1008,7 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dth", "stride_seqb", "stride_drh", "seqlen", "nchunks"])
 def _ssd_bwd_dcb_group_kernel(
     x_ptr,
     dout_ptr,
@@ -1154,7 +1156,7 @@ def _ssd_bwd_dcb_group_kernel(
     tl.store(out_ptrs, dcb_acc, mask=store_mask)
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dah", "stride_seqb", "stride_daoh", "seqlen", "nchunks"])
 def _ssd_bwd_dC_kernel(
     dout_ptr,
     B_ptr,
@@ -1295,7 +1297,7 @@ def _ssd_bwd_dC_kernel(
     tl.store(dC_ptrs, dC_acc.to(dC_ptr.dtype.element_ty), mask=q_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["stride_seqb", "seqlen", "nchunks"])
+@triton.jit(do_not_specialize=["stride_dth", "stride_seqb", "seqlen", "nchunks"])
 def _ssd_bwd_dB_kernel(
     x_ptr,
     C_ptr,

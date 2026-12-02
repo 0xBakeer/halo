@@ -6,10 +6,10 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.kernels.fused_router_linear import fused_bf16_linear_fp32_out, warm_fused_router_linear_kernels
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -59,12 +59,14 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return "none (gateless)"
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+        w = getattr(getattr(self, "gate", None), "weight", None)
+        if w is not None and w.is_cuda and w.dtype == torch.bfloat16 and w.ndim == 2:
+            warm_fused_router_linear_kernels(w.device, w.shape[1], w.shape[0])
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+        return fused_bf16_linear_fp32_out(flat, self.gate.weight)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
