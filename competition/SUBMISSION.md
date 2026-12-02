@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-In Halo 1.3.0, Nemotron-H's 23 Mamba-2 layers (58.0% of forward+backward step time on Nemotron 3.5 Lightning and 64.8% on Super VL) run through an eager FP32 PyTorch `torch.einsum` chunk scan (`halo/models/families/nemotron_h.py`) that materializes multi-gigabyte 5D intermediates and runs on SIMT FP32 rather than Tensor Cores, followed by an unfused per-group gated RMSNorm (`NemotronHRMSNormGated`). This submission adds original pure-Triton forward and backward kernels (`halo/kernels/mamba2_ssd.py` and `halo/kernels/rms_norm_gated.py`) keeping discretization, cumulative decay, `seq_idx` document isolation, and inter-chunk state passing in exact FP32 SRAM while running intra/inter-chunk contractions on Tensor Cores, pre-warmed at model load via `halo/models/kernel_warmups.py`.
+In Halo 1.3.0, Nemotron-H's 23 Mamba-2 layers account for 58.0% of forward and backward step time on Nemotron 3.5 Lightning (64.8% on Super VL). They run through an eager FP32 PyTorch `torch.einsum` chunk scan (`halo/models/families/nemotron_h.py`) that materializes multi-gigabyte 5D intermediates on SIMT FP32 rather than Tensor Cores, followed by an unfused per-group gated RMSNorm (`NemotronHRMSNormGated`). This change adds Triton forward and backward kernels (`halo/kernels/mamba2_ssd.py` and `halo/kernels/rms_norm_gated.py`) that keep discretization, cumulative decay, `seq_idx` document isolation, and inter-chunk state passing in FP32 SRAM while running chunk contractions on Tensor Cores with load-time kernel warm-up via `halo/models/kernel_warmups.py`.
 
 ## Result
 
@@ -24,12 +24,12 @@ Pending official `compare.py run nemotron-3.5-lightning-sft-ep8` measurements.
 ## How to reproduce
 
 ```bash
-# Pending full compare.py run measurement
+# Pending compare.py run measurement
 ```
 
 ## What it builds on
 
-Nothing (original pure-Triton kernels; exact algorithmic credit and references to be listed upon completion).
+Nothing (original Triton kernels; algorithmic references will be listed upon completion).
 
 ## Limits
 
