@@ -490,6 +490,52 @@ def _bench_lightning_scan_and_norm(device: torch.device) -> dict[str, float]:
     return metrics
 
 
+def check_ssd_extreme_decay_no_cancellation(device: torch.device) -> None:
+    """Pretrained Nemotron-H layers hold fast-decay heads (A down to -22k) and large D (up to 26); strict lower-triangle
+    ddA backward must never amplify diagonal or BF16 skip-subtraction rounding into A_log/dt/dt_bias gradients."""
+    x, dt, _, B, C, _, _ = _make_ssd_inputs(device, 1, 512, 64, 64, 8, 128, torch.bfloat16, seed=_SEED + 91)
+    A_log = torch.linspace(-5.0, 10.0, 64, device=device, dtype=torch.bfloat16)
+    D = torch.linspace(-1.0, 26.0, 64, device=device, dtype=torch.bfloat16)
+    dt_bias = torch.linspace(-10.0, 10.0, 64, device=device, dtype=torch.bfloat16)
+    gen = torch.Generator(device=device).manual_seed(_SEED + 92)
+    grad_out = torch.randn(x.shape, generator=gen, device=device, dtype=torch.bfloat16) * 0.05
+
+    def _run(use_triton: bool, precision: str = "tf32"):
+        x_i = x.detach().clone().requires_grad_(True)
+        dt_i = dt.detach().clone().requires_grad_(True)
+        a_log_i = A_log.detach().clone().requires_grad_(True)
+        b_i = B.detach().clone().requires_grad_(True)
+        c_i = C.detach().clone().requires_grad_(True)
+        d_i = D.detach().clone().requires_grad_(True)
+        bias_i = dt_bias.detach().clone().requires_grad_(True)
+        A_i = -torch.exp(a_log_i.float())
+        if use_triton:
+            y = mamba2_ssd_chunk_scan(
+                x_i, dt_i, A_i, b_i, c_i, 128, D=d_i, dt_bias=bias_i, dt_softplus=True, precision=precision
+            )
+        else:
+            y, _ = nemotron_h._grouped_chunk_scan(
+                x_i, dt_i, A_i, b_i, c_i, 128, d_i, bias_i, None, True, (0.0, float("inf"))
+            )
+        (y.float() * grad_out.float()).sum().backward()
+        return {
+            "x": x_i.grad,
+            "dt": dt_i.grad,
+            "A_log": a_log_i.grad,
+            "B": b_i.grad,
+            "C": c_i.grad,
+            "D": d_i.grad,
+            "dt_bias": bias_i.grad,
+        }
+
+    ref = _run(False)
+    for precision, tol in (("tf32", 1.5e-2), ("bf16", 2.5e-2)):
+        got = _run(True, precision)
+        for name, ref_g in ref.items():
+            err = fro_rel_err(got[name], ref_g)
+            assert err <= tol, f"extreme_decay/{precision} {name}: {err:.3e} > {tol:.3e}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba2_ssd", partial_state=False)
 def run(ctx) -> dict:
     device = ctx.device
@@ -499,6 +545,9 @@ def run(ctx) -> dict:
     record_check(checks, "ssd_options", functools.partial(check_ssd_options, device))
     record_check(checks, "ssd_seq_idx_isolation", functools.partial(check_ssd_seq_idx_isolation, device))
     record_check(checks, "ssd_bf16_lightning_shape", functools.partial(check_ssd_bf16_lightning_shape, device))
+    record_check(
+        checks, "ssd_extreme_decay_no_cancellation", functools.partial(check_ssd_extreme_decay_no_cancellation, device)
+    )
     record_check(checks, "grouped_rms_norm_gated", functools.partial(check_grouped_rms_norm_gated, device))
     record_check(checks, "no_compile_after_warmup", functools.partial(check_no_compile_after_warmup, device))
     metrics = _bench_lightning_scan_and_norm(device)

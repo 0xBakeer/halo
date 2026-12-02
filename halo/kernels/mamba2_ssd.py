@@ -44,7 +44,7 @@ def resolve_mamba2_dot_mode(precision: str, input_dtype: torch.dtype) -> int:
             return _DOT_IEEE
         if input_dtype == torch.float16:
             return _DOT_FP16
-        return _DOT_BF16
+        return _DOT_TF32
     if mode not in _PRECISION_TO_MODE:
         raise ValueError(f"Unsupported Mamba-2 SSD precision {precision!r} (expected auto, bf16, fp16, tf32 or ieee)")
     return _PRECISION_TO_MODE[mode]
@@ -752,7 +752,6 @@ def _ssd_state_passing_bwd_kernel(
     do_not_specialize=[
         "stride_xb",
         "stride_xl",
-        "stride_yb",
         "stride_dob",
         "stride_dol",
         "stride_Bb",
@@ -773,7 +772,6 @@ def _ssd_state_passing_bwd_kernel(
 )
 def _ssd_bwd_dx_ddt_dA_dD_kernel(
     x_ptr,
-    y_ptr,
     dout_ptr,
     B_ptr,
     C_ptr,
@@ -784,17 +782,13 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
     seq_idx_ptr,
     dx_ptr,
     ddt_x_ptr,
-    ddA_cs_ptr,
+    ddA_cs_neg_ptr,
     ddA_end_partial_ptr,
     dD_partial_ptr,
     stride_xb,
     stride_xl,
     stride_xh,
     stride_xp,
-    stride_yb,
-    stride_yl,
-    stride_yh,
-    stride_yp,
     stride_dob,
     stride_dol,
     stride_doh,
@@ -873,11 +867,12 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
     else:
         seq_s = tl.zeros((BLOCK_S,), dtype=tl.int32)
         cs_valid = s_mask
+    # Only s < last_l depends on dA_end - dA_s (at s == last_l the exponent is identically 0).
+    cs_strict = cs_valid & (offs_s < last_l)
     scale_end = tl.where(cs_valid, tl.exp(tl.minimum((dA_end - dA_s).to(tl.float32), 0.0)), 0.0)
     d_val = tl.load(D_ptr + h).to(tl.float32) if HAS_D else 0.0
 
     ddt_acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
-    ddA_pos_acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
     inner_cs_acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
     dD_acc = 0.0
 
@@ -953,18 +948,13 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
         dx_ptrs = dx_ptr + b * stride_dxb + t_s[:, None] * stride_dxl + h * stride_dxh + offs_p[None, :] * stride_dxp
         tl.store(dx_ptrs, dx_total.to(dx_ptr.dtype.element_ty), mask=s_mask[:, None] & p_mask[None, :])
 
-        y_s_ptrs = y_ptr + b * stride_yb + t_s[:, None] * stride_yl + h * stride_yh + offs_p[None, :] * stride_yp
-        y_s = tl.load(y_s_ptrs, mask=s_mask[:, None] & p_mask[None, :], other=0.0).to(tl.float32)
-        y_no_skip = y_s - d_val * x_s if HAS_D else y_s
-        ddA_pos_acc += tl.sum(do_s * y_no_skip, axis=1)
-
-    ddA_s = ddA_pos_acc - ddt_acc * dt_s
+    inner_cs = tl.where(cs_strict, inner_cs_acc, 0.0)
     q_mask = offs_s < chunk_size
     tl.store(ddt_x_ptr + dt_base + offs_s * stride_dtq, tl.where(s_mask, ddt_acc, 0.0), mask=q_mask)
-    tl.store(ddA_cs_ptr + dt_base + offs_s * stride_dtq, tl.where(s_mask, ddA_s, 0.0), mask=q_mask)
+    tl.store(ddA_cs_neg_ptr + dt_base + offs_s * stride_dtq, -inner_cs, mask=q_mask)
     tl.store(
         ddA_end_partial_ptr + b * stride_epb + h * stride_eph + k * stride_epk + pid_s * stride_ept,
-        tl.sum(tl.where(s_mask, inner_cs_acc, 0.0), axis=0),
+        tl.sum(inner_cs, axis=0),
     )
     if COMPUTE_DD:
         tl.store(
@@ -979,10 +969,16 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
         "stride_xl",
         "stride_dob",
         "stride_dol",
+        "stride_Bb",
+        "stride_Bl",
+        "stride_Cb",
+        "stride_Cl",
         "stride_dtb",
         "stride_dth",
         "stride_seqb",
         "stride_dcb_b",
+        "stride_drb",
+        "stride_drh",
         "seqlen",
         "nchunks",
     ]
@@ -990,10 +986,14 @@ def _ssd_bwd_dx_ddt_dA_dD_kernel(
 def _ssd_bwd_dcb_group_kernel(
     x_ptr,
     dout_ptr,
+    B_ptr,
+    C_ptr,
     dt_ptr,
     dA_cumsum_ptr,
     seq_idx_ptr,
     dcb_group_ptr,
+    ddA_row_partial_ptr,
+    ddA_col_partial_ptr,
     stride_xb,
     stride_xl,
     stride_xh,
@@ -1002,6 +1002,14 @@ def _ssd_bwd_dcb_group_kernel(
     stride_dol,
     stride_doh,
     stride_dop,
+    stride_Bb,
+    stride_Bl,
+    stride_Bg,
+    stride_Bn,
+    stride_Cb,
+    stride_Cl,
+    stride_Cg,
+    stride_Cn,
     stride_dtb,
     stride_dth,
     stride_dtk,
@@ -1013,10 +1021,16 @@ def _ssd_bwd_dcb_group_kernel(
     stride_dcb_g,
     stride_dcb_q,
     stride_dcb_s,
+    stride_drb,
+    stride_drh,
+    stride_drk,
+    stride_drt,
+    stride_drq,
     seqlen,
     nchunks,
     chunk_size,
     headdim,
+    dstate,
     heads_per_group,
     HAS_SEQ_IDX: tl.constexpr,
     DOT_MODE: tl.constexpr,
@@ -1024,6 +1038,7 @@ def _ssd_bwd_dcb_group_kernel(
     BLOCK_Q: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
     pid_bk = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1).to(tl.int64)
@@ -1052,10 +1067,25 @@ def _ssd_bwd_dcb_group_kernel(
         seq_q = tl.load(seq_idx_ptr + b * stride_seqb + t_q * stride_seql, mask=q_mask, other=-2)
         seq_s = tl.load(seq_idx_ptr + b * stride_seqb + t_s * stride_seql, mask=s_mask, other=-3)
         valid_c = valid_c & (seq_q[:, None] == seq_s[None, :])
+    strict_valid = valid_c & (offs_q[:, None] > offs_s[None, :])
+
+    # Compute group-shared C[q] @ B[s]^T once for all heads in group g so strictly lower-triangular
+    # P_h[q, s] = dcb_h[q, s] * cb_qs[q, s] gives cancellation-free ddA_cs without reading BF16 y or subtracting D*x.
+    cb_qs = tl.zeros((BLOCK_Q, BLOCK_S), dtype=tl.float32)
+    for n_start in range(0, dstate, BLOCK_N):
+        offs_n = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
+        n_mask = offs_n < dstate
+        C_ptrs = C_ptr + b * stride_Cb + t_q[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
+        B_ptrs = B_ptr + b * stride_Bb + t_s[None, :] * stride_Bl + g * stride_Bg + offs_n[:, None] * stride_Bn
+        C_tile = tl.load(C_ptrs, mask=q_mask[:, None] & n_mask[None, :], other=0.0)
+        B_tile = tl.load(B_ptrs, mask=n_mask[:, None] & s_mask[None, :], other=0.0)
+        cb_qs += _dot_fp32(C_tile, B_tile, DOT_MODE)
 
     dcb_acc = tl.zeros((BLOCK_Q, BLOCK_S), dtype=tl.float32)
     h_start = g * heads_per_group
     p_iters = 1 if SINGLE_P else tl.cdiv(headdim, BLOCK_P)
+    q_store = offs_q < chunk_size
+    s_store = offs_s < chunk_size
     for h_off in range(0, heads_per_group):
         h = h_start + h_off
         dt_base = b * stride_dtb + h * stride_dth + k * stride_dtk
@@ -1076,10 +1106,20 @@ def _ssd_bwd_dcb_group_kernel(
             x_tile = tl.load(x_s_ptrs, mask=p_mask[:, None] & s_mask[None, :], other=0.0)
             dout_x += _dot_fp32(do_tile, x_tile, DOT_MODE)
 
-        dcb_acc += (
+        dcb_h = (
             dout_x
             * tl.where(valid_c, tl.exp(tl.minimum((dA_q[:, None] - dA_s[None, :]).to(tl.float32), 0.0)), 0.0)
             * dt_s[None, :]
+        )
+        dcb_acc += dcb_h
+
+        P_h = tl.where(strict_valid, dcb_h * cb_qs, 0.0)
+        dr_base = b * stride_drb + h * stride_drh + k * stride_drk
+        tl.store(
+            ddA_row_partial_ptr + dr_base + pid_s * stride_drt + offs_q * stride_drq, tl.sum(P_h, axis=1), mask=q_store
+        )
+        tl.store(
+            ddA_col_partial_ptr + dr_base + pid_q * stride_drt + offs_s * stride_drq, tl.sum(P_h, axis=0), mask=s_store
         )
 
     out_ptrs = (
@@ -1090,7 +1130,7 @@ def _ssd_bwd_dcb_group_kernel(
         + offs_q[:, None] * stride_dcb_q
         + offs_s[None, :] * stride_dcb_s
     )
-    store_mask = (offs_q[:, None] < chunk_size) & (offs_s[None, :] < chunk_size)
+    store_mask = q_store[:, None] & s_store[None, :]
     tl.store(out_ptrs, dcb_acc, mask=store_mask)
 
 
@@ -1100,12 +1140,16 @@ def _ssd_bwd_dcb_group_kernel(
         "stride_dol",
         "stride_Bb",
         "stride_Bl",
+        "stride_Cb",
+        "stride_Cl",
         "stride_dab",
         "stride_dah",
         "stride_sb",
         "stride_seqb",
         "stride_dcb_b",
         "stride_dCb",
+        "stride_daob",
+        "stride_daoh",
         "seqlen",
         "nchunks",
     ]
@@ -1113,11 +1157,13 @@ def _ssd_bwd_dcb_group_kernel(
 def _ssd_bwd_dC_kernel(
     dout_ptr,
     B_ptr,
+    C_ptr,
     dA_cumsum_ptr,
     states_in_ptr,
     seq_idx_ptr,
     dcb_group_ptr,
     dC_ptr,
+    ddA_off_partial_ptr,
     stride_dob,
     stride_dol,
     stride_doh,
@@ -1126,6 +1172,10 @@ def _ssd_bwd_dC_kernel(
     stride_Bl,
     stride_Bg,
     stride_Bn,
+    stride_Cb,
+    stride_Cl,
+    stride_Cg,
+    stride_Cn,
     stride_dab,
     stride_dah,
     stride_dak,
@@ -1146,6 +1196,11 @@ def _ssd_bwd_dC_kernel(
     stride_dCl,
     stride_dCg,
     stride_dCn,
+    stride_daob,
+    stride_daoh,
+    stride_daok,
+    stride_daon,
+    stride_daoq,
     seqlen,
     nchunks,
     chunk_size,
@@ -1185,9 +1240,13 @@ def _ssd_bwd_dC_kernel(
     else:
         off_valid = q_mask
 
+    C_q_ptrs = C_ptr + b * stride_Cb + t_q[:, None] * stride_Cl + g * stride_Cg + offs_n[None, :] * stride_Cn
+    C_q = tl.load(C_q_ptrs, mask=off_valid[:, None] & n_mask[None, :], other=0.0).to(tl.float32)
+
     dC_acc = tl.zeros((BLOCK_Q, BLOCK_N), dtype=tl.float32)
     h_start = g * heads_per_group
     p_iters = 1 if SINGLE_P else tl.cdiv(headdim, BLOCK_P)
+    q_store = offs_q < chunk_size
 
     for h_off in range(0, heads_per_group):
         h = h_start + h_off
@@ -1196,6 +1255,7 @@ def _ssd_bwd_dC_kernel(
         off_scale = tl.where(off_valid, tl.exp(dA_q.to(tl.float32)), 0.0)
 
         s_base = states_in_ptr + b * stride_sb + k * stride_sk + h * stride_sh
+        dC_off_h = tl.zeros((BLOCK_Q, BLOCK_N), dtype=tl.float32)
         for p_idx in range(0, p_iters):
             p_start = 0 if SINGLE_P else p_idx * BLOCK_P
             offs_p = p_start + tl.arange(0, BLOCK_P).to(tl.int64)
@@ -1209,7 +1269,12 @@ def _ssd_bwd_dC_kernel(
             )
             S_ptrs = s_base + offs_p[:, None] * stride_sp + offs_n[None, :] * stride_sn
             S_tile = tl.load(S_ptrs, mask=p_mask[:, None] & n_mask[None, :], other=0.0)
-            dC_acc += _dot_fp32(do_q, S_tile, DOT_MODE)
+            dC_off_h += _dot_fp32(do_q, S_tile, DOT_MODE)
+
+        dC_acc += dC_off_h
+        ddA_off_h = tl.where(off_valid, tl.sum(dC_off_h * C_q, axis=1), 0.0)
+        dao_base = b * stride_daob + h * stride_daoh + k * stride_daok + pid_n * stride_daon
+        tl.store(ddA_off_partial_ptr + dao_base + offs_q * stride_daoq, ddA_off_h, mask=q_store)
 
     dcb_base = dcb_group_ptr + b * stride_dcb_b + k * stride_dcb_k + g * stride_dcb_g
     s_limit = tl.minimum(chunk_len, (pid_q + 1) * BLOCK_Q)
@@ -1431,8 +1496,8 @@ def _ssd_bwd_ddt_dA_dtbias_kernel(
     t = chunk_start + offs_q
 
     v_base = b * stride_vb + h * stride_vh + k * stride_vk
-    ddA_cs = tl.load(ddA_cs_ptr + v_base + offs_q * stride_vq, mask=in_bounds, other=0.0)
-    end_bonus = tl.load(ddA_end_bonus_ptr + b * stride_eb + h * stride_eh + k * stride_ek)
+    ddA_cs = tl.load(ddA_cs_ptr + v_base + offs_q * stride_vq, mask=in_bounds, other=0.0).to(tl.float64)
+    end_bonus = tl.load(ddA_end_bonus_ptr + b * stride_eb + h * stride_eh + k * stride_ek).to(tl.float64)
     ddA_cs = tl.where(offs_q == last_l, ddA_cs + end_bonus, ddA_cs)
 
     if HAS_SEQ_IDX:
@@ -1441,11 +1506,11 @@ def _ssd_bwd_ddt_dA_dtbias_kernel(
         next_in = (offs_q < last_l) & in_bounds
         s_next = tl.load(seq_idx_ptr + b * stride_seqb + t_next * stride_seql, mask=next_in, other=-3)
         reset_rev = tl.where((offs_q >= last_l) | (s_cur != s_next), 1, 0).to(tl.int32)
-        ddA, _ = tl.associative_scan((ddA_cs, reset_rev), axis=0, combine_fn=_seg_cumsum_combine, reverse=True)
+        ddA_f64, _ = tl.associative_scan((ddA_cs, reset_rev), axis=0, combine_fn=_seg_cumsum_combine, reverse=True)
     else:
-        ddA = tl.cumsum(ddA_cs, axis=0, reverse=True)
+        ddA_f64 = tl.cumsum(ddA_cs, axis=0, reverse=True)
 
-    ddA = tl.where(in_bounds, ddA, 0.0)
+    ddA = tl.where(in_bounds, ddA_f64, 0.0).to(tl.float32)
     dt_val = tl.load(dt_val_ptr + v_base + offs_q * stride_vq, mask=in_bounds, other=0.0)
     ddt_x = tl.load(ddt_x_ptr + v_base + offs_q * stride_vq, mask=in_bounds, other=0.0)
     A_val = tl.load(A_ptr + h).to(tl.float32)
@@ -1619,7 +1684,7 @@ class _Mamba2SSD(torch.autograd.Function):
             BLOCK_P=block_p,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
-            num_warps=8,
+            num_warps=4,
             num_stages=3,
         )
 
@@ -1743,7 +1808,6 @@ class _Mamba2SSD(torch.autograd.Function):
             dt_out,
             dA_cumsum,
             states_in,
-            out,
         )
         ctx.chunk_size = chunk_size
         ctx.dt_softplus = dt_softplus
@@ -1761,7 +1825,7 @@ class _Mamba2SSD(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, *grad_outputs):
-        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in, out = ctx.saved_tensors
+        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in = ctx.saved_tensors
         dout = _ensure_last_contiguous(grad_outputs[0])
         dfinal = grad_outputs[1].contiguous() if (ctx.return_final_states and grad_outputs[1] is not None) else None
 
@@ -1821,7 +1885,7 @@ class _Mamba2SSD(torch.autograd.Function):
             BLOCK_P=block_p,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
-            num_warps=8,
+            num_warps=4,
             num_stages=3,
         )
 
@@ -1895,13 +1959,13 @@ class _Mamba2SSD(torch.autograd.Function):
         )
         del dstates_in, dsi_flat
 
-        # 3. Fused dx, ddt_from_x, ddA_cumsum, and partial dD.
+        # 3. Fused dx, ddt_from_x, strict chunk-state ddA_cs_neg/ddA_end, and partial dD.
         block_s = _tile_dim(chunk_size, 64)
         block_l = _tile_dim(chunk_size, 32)
         num_s_tiles = triton.cdiv(chunk_size, block_s)
         dx = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
         ddt_x = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
-        ddA_cs = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
+        ddA_cs_neg = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
         ddA_end_partial = torch.empty((batch, nheads, nchunks, num_s_tiles), device=device, dtype=torch.float32)
         compute_dD = D_c is not None and ctx.needs_input_grad[6]
         dD_partial = (
@@ -1918,7 +1982,6 @@ class _Mamba2SSD(torch.autograd.Function):
 
         _ssd_bwd_dx_ddt_dA_dD_kernel[(batch * nchunks, nheads, num_s_tiles)](
             x,
-            out,
             dout,
             B_in,
             C_in,
@@ -1929,17 +1992,13 @@ class _Mamba2SSD(torch.autograd.Function):
             seq_arg,
             dx,
             ddt_x,
-            ddA_cs,
+            ddA_cs_neg,
             ddA_end_partial,
             dD_partial,
             x.stride(0),
             x.stride(1),
             x.stride(2),
             x.stride(3),
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            out.stride(3),
             dout.stride(0),
             dout.stride(1),
             dout.stride(2),
@@ -1994,18 +2053,29 @@ class _Mamba2SSD(torch.autograd.Function):
             num_stages=_bwd_stages(device, dot_mode, heavy=False),
         )
 
-        # 4a. Group-summed lower-triangular dcb_group[b, k, g, q, s] computed once (shared by dC and transposed dB).
+        # 4a. Group-summed lower-triangular dcb_group[b, k, g, q, s] + strict lower-triangular intra-chunk ddA partials.
         block_q = _tile_dim(chunk_size, 64)
         num_q_tiles = triton.cdiv(chunk_size, block_q)
+        num_n_tiles = triton.cdiv(dstate, block_n)
         num_lower_tiles = num_q_tiles * (num_q_tiles + 1) // 2
         dcb_group = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
+        ddA_row_partial = torch.zeros(
+            (batch, nheads, nchunks, num_q_tiles, chunk_size), device=device, dtype=torch.float32
+        )
+        ddA_col_partial = torch.zeros(
+            (batch, nheads, nchunks, num_q_tiles, chunk_size), device=device, dtype=torch.float32
+        )
         _ssd_bwd_dcb_group_kernel[(batch * nchunks, ngroups, num_lower_tiles)](
             x,
             dout,
+            B_in,
+            C_in,
             dt_out,
             dA_cumsum,
             seq_arg,
             dcb_group,
+            ddA_row_partial,
+            ddA_col_partial,
             x.stride(0),
             x.stride(1),
             x.stride(2),
@@ -2014,6 +2084,14 @@ class _Mamba2SSD(torch.autograd.Function):
             dout.stride(1),
             dout.stride(2),
             dout.stride(3),
+            B_in.stride(0),
+            B_in.stride(1),
+            B_in.stride(2),
+            B_in.stride(3),
+            C_in.stride(0),
+            C_in.stride(1),
+            C_in.stride(2),
+            C_in.stride(3),
             dt_out.stride(0),
             dt_out.stride(1),
             dt_out.stride(2),
@@ -2025,10 +2103,16 @@ class _Mamba2SSD(torch.autograd.Function):
             dcb_group.stride(2),
             dcb_group.stride(3),
             dcb_group.stride(4),
+            ddA_row_partial.stride(0),
+            ddA_row_partial.stride(1),
+            ddA_row_partial.stride(2),
+            ddA_row_partial.stride(3),
+            ddA_row_partial.stride(4),
             seqlen,
             nchunks,
             chunk_size,
             headdim,
+            dstate,
             heads_per_group,
             HAS_SEQ_IDX=seq_c is not None,
             DOT_MODE=dot_mode,
@@ -2036,22 +2120,28 @@ class _Mamba2SSD(torch.autograd.Function):
             BLOCK_Q=block_q,
             BLOCK_S=block_s,
             BLOCK_P=block_p,
+            BLOCK_N=block_n,
             num_warps=8,
             num_stages=_bwd_stages(device, dot_mode, heavy=False),
         )
 
-        # 4b. Split single-accumulator dC and dB kernels reusing dcb_group and its transpose (zero spills, zero atomics).
+        # 4b. Split single-accumulator dC (+ off-diagonal ddA partial) and dB kernels reusing dcb_group.
         dC = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=C_in.dtype)
         dB = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=B_in.dtype)
-        grid_bc = (batch * nchunks, ngroups, num_q_tiles * triton.cdiv(dstate, block_n))
+        ddA_off_partial = torch.empty(
+            (batch, nheads, nchunks, num_n_tiles, chunk_size), device=device, dtype=torch.float32
+        )
+        grid_bc = (batch * nchunks, ngroups, num_q_tiles * num_n_tiles)
         _ssd_bwd_dC_kernel[grid_bc](
             dout,
             B_in,
+            C_in,
             dA_cumsum,
             states_in,
             seq_arg,
             dcb_group,
             dC,
+            ddA_off_partial,
             dout.stride(0),
             dout.stride(1),
             dout.stride(2),
@@ -2060,6 +2150,10 @@ class _Mamba2SSD(torch.autograd.Function):
             B_in.stride(1),
             B_in.stride(2),
             B_in.stride(3),
+            C_in.stride(0),
+            C_in.stride(1),
+            C_in.stride(2),
+            C_in.stride(3),
             dA_cumsum.stride(0),
             dA_cumsum.stride(1),
             dA_cumsum.stride(2),
@@ -2080,6 +2174,11 @@ class _Mamba2SSD(torch.autograd.Function):
             dC.stride(1),
             dC.stride(2),
             dC.stride(3),
+            ddA_off_partial.stride(0),
+            ddA_off_partial.stride(1),
+            ddA_off_partial.stride(2),
+            ddA_off_partial.stride(3),
+            ddA_off_partial.stride(4),
             seqlen,
             nchunks,
             chunk_size,
@@ -2151,8 +2250,17 @@ class _Mamba2SSD(torch.autograd.Function):
         )
         del dcb_group, dchunk_states, dcs_flat
 
-        # 5. Reverse segmented cumsum for ddA and chain rule to ddt_raw, dA, ddt_bias.
-        ddA_end_bonus = ddA_end_partial.sum(dim=-1) + ddA_pass_partial.sum(dim=-1)
+        # 5. FP64 cancellation-free assembly + reverse segmented cumsum for ddA and chain rule to ddt_raw, dA, ddt_bias.
+        ddA_cs = (
+            ddA_cs_neg.to(torch.float64)
+            + ddA_off_partial.sum(dim=-2, dtype=torch.float64)
+            + ddA_row_partial.sum(dim=-2, dtype=torch.float64)
+            - ddA_col_partial.sum(dim=-2, dtype=torch.float64)
+        )
+        del ddA_cs_neg, ddA_off_partial, ddA_row_partial, ddA_col_partial
+        ddA_end_bonus = ddA_end_partial.sum(dim=-1, dtype=torch.float64) + ddA_pass_partial.sum(
+            dim=-1, dtype=torch.float64
+        )
         ddt_raw = torch.empty((batch, seqlen, nheads), device=device, dtype=dt_in.dtype)
         dA_partial = torch.empty((batch, nchunks, nheads), device=device, dtype=torch.float32)
         ddt_bias_partial = (
