@@ -333,9 +333,9 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
-    sorted_token_idx, sorted_weights, _e, _o, _i, dest = sort_routing_with_plan(
-        experts, weights, num_local_experts, counts
-    )
+    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
-    replayed = replay_weight_sort(weights, dest, sorted_token_idx.shape[0])
-    torch.autograd.grad(replayed.sum(), weights)
+    if device.type == "cuda":
+        dest = torch.arange(top_k, dtype=torch.int32, device=device)
+        replayed = replay_weight_sort(weights, dest, top_k)
+        torch.autograd.grad(replayed.sum(), weights)

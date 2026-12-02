@@ -241,8 +241,7 @@ class EPExpertComputeMixin:
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
     def _wire_padded_hidden(self) -> int | None:
-        dispatcher = getattr(self, "dispatcher", None)
-        return dispatcher.wire_padded_hidden if dispatcher is not None else None
+        return getattr(getattr(self, "dispatcher", None), "wire_padded_hidden", None)
 
     def _compute_experts_grouped(
         self,

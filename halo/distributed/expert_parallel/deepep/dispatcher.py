@@ -51,7 +51,7 @@ def _release_uninitialized_memory_fill() -> None:
 def _prepare_wire_tensor(tensor: torch.Tensor, dispatcher: DeepEPDispatcher) -> torch.Tensor:
     """Keep a pre-padded ``[:, :hidden]`` view strided at ``wire_padded_hidden`` intact so ``_ElasticBackend._pad`` can
     re-view it in place without copying; materialize contiguity for every other input."""
-    padded = dispatcher.wire_padded_hidden
+    padded = getattr(dispatcher, "wire_padded_hidden", None)
     if padded is not None and tensor.is_cuda and tensor.ndim == 2 and tensor.stride() == (padded, 1):
         return tensor
     return tensor.contiguous()

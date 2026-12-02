@@ -31,8 +31,11 @@ class _SigmoidRouter(EPGroupLimitedMoELayerBase):
         self.topk_group = topk_group
         self.norm_topk_prob = True
         self.routed_scaling_factor = 2.5
-        self._native_balancing_attr = None
         self._forced_topk_indices = None
+
+    @property
+    def _native_balancing_attr(self) -> str | None:
+        return None
 
     def _native_balancing_target(self):
         return None
