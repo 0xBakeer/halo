@@ -61,7 +61,7 @@ def resolve_mamba2_dot_mode(precision: str, input_dtype: torch.dtype) -> int:
             return _DOT_IEEE
         if input_dtype == torch.float16:
             return _DOT_FP16
-        return _DOT_TF32
+        return _DOT_BF16
     if mode not in _PRECISION_TO_MODE:
         raise ValueError(f"Unsupported Mamba-2 SSD precision {precision!r} (expected auto, bf16, fp16, tf32 or ieee)")
     return _PRECISION_TO_MODE[mode]

@@ -16,11 +16,7 @@ from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
 _SEED = 1234
-_ALL_KERNELS = (
-    fused_router_linear._bf16_linear_fp32_out_fwd_kernel,
-    fused_router_linear._fp32_bf16_linear_bwd_dx_kernel,
-    fused_router_linear._fp32_bf16_linear_bwd_dw_kernel,
-)
+_ALL_KERNELS = (fused_router_linear._bf16_linear_fp32_out_fwd_kernel,)
 
 
 def check_parity_shapes(device: torch.device) -> None:
@@ -93,7 +89,7 @@ def check_no_compile_after_warmup(device: torch.device) -> None:
     assert _compiled_binaries() == 0
     warm_fused_router_linear_kernels(device, 2688, 128)
     warm = _compiled_binaries()
-    assert warm == 3, f"expected 3 compiled kernels after warmup, got {warm}"
+    assert warm == 1, f"expected 1 compiled kernel after warmup, got {warm}"
     w = torch.randn((128, 2688), device=device, dtype=torch.bfloat16, requires_grad=True)
     for M in (1, 37, 1024, 8192, 32768):
         x = torch.randn((M, 2688), device=device, dtype=torch.bfloat16, requires_grad=True)

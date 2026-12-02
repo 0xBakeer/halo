@@ -27,6 +27,7 @@ from halo.model_loading.model_preparation import apply_family_patches, auto_load
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing import install_recompute_scopes
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -38,6 +39,7 @@ _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM = nemotron_modeling.NemotronHRMSNormGated
 _MLP = nemotron_modeling.NemotronHMLP
+_BLOCK = nemotron_modeling.NemotronHBlock
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
@@ -47,6 +49,7 @@ _STOCK_ATTRIBUTES = {
     (_MIXER, "forward"): _MIXER.forward,
     (_NORM, "forward"): _NORM.forward,
     (_MLP, "forward"): _MLP.forward,
+    (_BLOCK, "forward"): _BLOCK.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
@@ -618,6 +621,8 @@ def test_the_patches_apply_once(stock):
         _MIXER.forward,
         _MIXER.__init__,
         _NORM.forward,
+        _MLP.forward,
+        _BLOCK.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     )
@@ -626,6 +631,8 @@ def test_the_patches_apply_once(stock):
         _MIXER.forward,
         _MIXER.__init__,
         _NORM.forward,
+        _MLP.forward,
+        _BLOCK.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
@@ -758,6 +765,28 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
     stock_keys = load_file(tmp_path / "stock" / "model.safetensors")
     assert patched.keys() == stock_keys.keys()
     assert "language_model.lm_head.weight" in patched
+
+
+def test_dead_tail_recompute_elision_matches_full_recompute(patched, monkeypatch):
+    """Reentrant GC dead-tail skip produces bit-identical gradients across Mamba, Attention, and MoE blocks."""
+
+    def _run(skip_flag: str):
+        monkeypatch.setenv("HALO_DEAD_RECOMPUTE_SKIP", skip_flag)
+        torch.manual_seed(_SEED)
+        model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).train()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        install_recompute_scopes(model)
+        ids = _row_ids(16)
+        loss = model(input_ids=ids, labels=ids, use_cache=False).loss
+        loss.backward()
+        return loss.detach(), {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    loss_full, grads_full = _run("0")
+    loss_skip, grads_skip = _run("1")
+    assert torch.equal(loss_skip, loss_full)
+    assert grads_skip.keys() == grads_full.keys()
+    for name in grads_full:
+        assert torch.allclose(grads_skip[name], grads_full[name], atol=1e-6, rtol=1e-5), name
 
 
 if __name__ == "__main__":

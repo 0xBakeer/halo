@@ -16,11 +16,13 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag, env_str
+from halo.kernels.dead_recompute import add_or_skip_recompute, attach_tail_linear_skip, dead_recompute_skip_enabled
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation, warm_fused_relu2_kernels
+from halo.kernels.fused_rms_norm import fused_rms_norm_enabled, warm_fused_rms_norm_gemma_kernels
 from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, warm_mamba2_ssd_kernels
 from halo.kernels.rms_norm_gated import grouped_rms_norm_gated, warm_grouped_rms_norm_gated_kernels
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -34,6 +36,7 @@ logger = logging.getLogger(__name__)
 _MAX_PADDED_AREA = 1.25
 _NORM_FORWARD_ATTR = "_halo_mamba2_rms_norm_gated"
 _MLP_FORWARD_ATTR = "_halo_fused_relu2_mlp"
+_BLOCK_FORWARD_ATTR = "_halo_dead_recompute_block"
 _SUPPORTED_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _AUTO_SSD_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -398,11 +401,122 @@ def _patch_nemotron_h_mlp() -> None:
     patch_layer_forward(mlp_cls, forward)
 
 
+def _block_tail_linears(mixer: nn.Module) -> tuple[nn.Module, ...]:
+    """Direct tail linear projections whose forward output feeds only linear adds before ``NemotronHBlock`` returns."""
+    candidates = []
+    for attr in ("out_proj", "o_proj", "down_proj", "fc2_latent_proj"):
+        mod = getattr(mixer, attr, None)
+        if type(mod) is nn.Linear:
+            candidates.append(mod)
+    shared = getattr(mixer, "shared_experts", None)
+    if shared is not None and not (
+        shared._forward_hooks or shared._forward_pre_hooks or shared._backward_hooks or shared._backward_pre_hooks
+    ):
+        down = getattr(shared, "down_proj", None)
+        if type(down) is nn.Linear:
+            candidates.append(down)
+    return tuple(candidates)
+
+
+def _patch_nemotron_h_block() -> None:
+    block_cls = nemotron_modeling.NemotronHBlock
+    if getattr(block_cls.forward, _BLOCK_FORWARD_ATTR, False):
+        return
+    original = block_cls.forward
+
+    @functools.wraps(original)
+    def forward(
+        self,
+        hidden_states,
+        cache=None,
+        attention_mask=None,
+        position_ids=None,
+        use_cache=False,
+        **kwargs,
+    ):
+        scope = active_recompute_scope()
+        if (
+            scope is None
+            or not (scope.is_recompute and scope.is_reentrant)
+            or not dead_recompute_skip_enabled()
+            or cache is not None
+            or kwargs.get("past_key_values") is not None
+            or use_cache
+            or self._forward_hooks
+            or self._forward_pre_hooks
+            or self._backward_hooks
+            or self._backward_pre_hooks
+            or self.mixer._forward_hooks
+            or self.mixer._forward_pre_hooks
+            or self.mixer._backward_hooks
+            or self.mixer._backward_pre_hooks
+        ):
+            return original(
+                self,
+                hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        residual = hidden_states
+        norm_in = hidden_states.to(dtype=self.norm.weight.dtype)
+        hidden_states = self.norm(norm_in)
+
+        marked: list[int] = []
+        for lin in _block_tail_linears(self.mixer):
+            if attach_tail_linear_skip(lin):
+                lid = id(lin)
+                if lid not in scope.discarded_tail_linears:
+                    scope.discarded_tail_linears.add(lid)
+                    marked.append(lid)
+        prev_add = scope.discard_tail_add
+        scope.discard_tail_add = True
+        try:
+            if self.block_type == "linear_attention":
+                hidden_states = self.mixer(
+                    hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+            elif self.block_type == "full_attention":
+                hidden_states, _ = self.mixer(
+                    hidden_states=hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            else:
+                hidden_states = self.mixer(hidden_states)
+            return add_or_skip_recompute(residual, hidden_states)
+        finally:
+            scope.discard_tail_add = prev_add
+            for lid in marked:
+                scope.discarded_tail_linears.discard(lid)
+
+    setattr(forward, _BLOCK_FORWARD_ATTR, True)
+    patch_layer_forward(block_cls, forward)
+
+
 def warm_nemotron_h_mamba_kernels(model: nn.Module) -> None:
-    """Compile Triton Mamba-2 SSD, grouped gated RMSNorm, and fused relu2 kernels for every CUDA layout of ``model``.
-    Rank-local, no collective."""
+    """Compile Triton Mamba-2 SSD, grouped gated RMSNorm, Gemma RMSNorm, and fused relu2 kernels for every CUDA layout of
+    ``model``. Rank-local, no collective."""
     if not torch.cuda.is_available():
         return
+    if fused_rms_norm_enabled():
+        rms_layouts: set[tuple] = set()
+        for module in model.modules():
+            if isinstance(module, nemotron_modeling.NemotronHRMSNorm):
+                w = getattr(module, "weight", None)
+                if w is not None and w.device.type == "cuda" and w.dtype == torch.bfloat16:
+                    rms_layouts.add((w.device, w.dtype, w.numel(), module.variance_epsilon, bool(w.requires_grad)))
+        for device, dtype, hidden, eps, req_grad in sorted(rms_layouts, key=str):
+            warm_fused_rms_norm_gemma_kernels(device, dtype, hidden, eps, weight_requires_grad=req_grad)
     if fused_relu2_enabled():
         relu2_layouts: set[tuple] = set()
         for module in model.modules():
@@ -525,6 +639,11 @@ def apply_nemotron_h_patches() -> None:
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
     verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -533,6 +652,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_rms_norm_gated()
     _patch_nemotron_h_mlp()
+    _patch_nemotron_h_block()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_h_mamba_kernels)

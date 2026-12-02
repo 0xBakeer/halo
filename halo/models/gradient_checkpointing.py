@@ -34,7 +34,15 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = (
+        "_slots",
+        "_cursors",
+        "_pass",
+        "grad_enabled",
+        "is_reentrant",
+        "discarded_tail_linears",
+        "discard_tail_add",
+    )
 
     def __init__(self):
         self._slots: dict[tuple[int, str], list[dict]] = {}
@@ -43,6 +51,9 @@ class RecomputeScope:
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
+        self.is_reentrant = False
+        self.discarded_tail_linears: set[int] = set()
+        self.discard_tail_add = False
 
     @property
     def is_recompute(self) -> bool:
@@ -65,12 +76,19 @@ class RecomputeScope:
 
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
+        if self._pass == 1:
+            # Reentrant checkpoint runs pass 1 under torch.no_grad(); non-reentrant keeps grad enabled.
+            self.is_reentrant = self.grad_enabled and not torch.is_grad_enabled()
         self._cursors.clear()
+        self.discarded_tail_linears.clear()
+        self.discard_tail_add = False
         _stack().append(self)
         return self
 
     def __exit__(self, *exc_info) -> bool:
         _stack().pop()
+        self.discarded_tail_linears.clear()
+        self.discard_tail_add = False
         # The last pass that reads the slots; the reentrant checkpoint keeps this scope until the loss is dropped, and
         # with it every layer's replay cache, DeepEP receive buffers included.
         if self.is_recompute:
