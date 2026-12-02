@@ -18,7 +18,6 @@ from torch import nn
 from halo.env import env_flag, env_str
 from halo.kernels.dead_recompute import add_or_skip_recompute, attach_tail_linear_skip, dead_recompute_skip_enabled
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation, warm_fused_relu2_kernels
-from halo.kernels.fused_rms_norm import fused_rms_norm_enabled, warm_fused_rms_norm_gemma_kernels
 from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, warm_mamba2_ssd_kernels
 from halo.kernels.rms_norm_gated import grouped_rms_norm_gated, warm_grouped_rms_norm_gated_kernels
 from halo.models.attention.tensor_memo import TensorMemo
@@ -504,19 +503,10 @@ def _patch_nemotron_h_block() -> None:
 
 
 def warm_nemotron_h_mamba_kernels(model: nn.Module) -> None:
-    """Compile Triton Mamba-2 SSD, grouped gated RMSNorm, Gemma RMSNorm, and fused relu2 kernels for every CUDA layout of
-    ``model``. Rank-local, no collective."""
+    """Compile Triton Mamba-2 SSD, grouped gated RMSNorm, and fused relu2 kernels for every CUDA layout of ``model``.
+    Rank-local, no collective."""
     if not torch.cuda.is_available():
         return
-    if fused_rms_norm_enabled():
-        rms_layouts: set[tuple] = set()
-        for module in model.modules():
-            if isinstance(module, nemotron_modeling.NemotronHRMSNorm):
-                w = getattr(module, "weight", None)
-                if w is not None and w.device.type == "cuda" and w.dtype == torch.bfloat16:
-                    rms_layouts.add((w.device, w.dtype, w.numel(), module.variance_epsilon, bool(w.requires_grad)))
-        for device, dtype, hidden, eps, req_grad in sorted(rms_layouts, key=str):
-            warm_fused_rms_norm_gemma_kernels(device, dtype, hidden, eps, weight_requires_grad=req_grad)
     if fused_relu2_enabled():
         relu2_layouts: set[tuple] = set()
         for module in model.modules():
