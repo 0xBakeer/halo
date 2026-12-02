@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 _MAX_PADDED_AREA = 1.25
 _NORM_FORWARD_ATTR = "_halo_mamba2_rms_norm_gated"
 _SUPPORTED_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_AUTO_SSD_DTYPES = (torch.bfloat16, torch.float16)
 
 
 def uses_mamba2_kernels() -> bool:
@@ -198,11 +199,13 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        precision = resolve_mamba2_precision()
+        ssd_dtypes = _AUTO_SSD_DTYPES if precision.strip().lower() == "auto" else _SUPPORTED_KERNEL_DTYPES
         if (
             uses_mamba2_kernels()
             and hidden_states.is_cuda
             and hidden_states.numel() > 0
-            and hidden_states.dtype in _SUPPORTED_KERNEL_DTYPES
+            and hidden_states.dtype in ssd_dtypes
         ):
             if seq_idx is not None and (initial_states is not None or return_final_states):
                 layout = _row_layout(seq_idx)
@@ -225,7 +228,7 @@ def _document_chunk_scan(
                 dt_limit=dt_limit,
                 return_final_states=return_final_states,
                 seq_idx=seq_idx,
-                precision=resolve_mamba2_precision(),
+                precision=precision,
             )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
@@ -377,7 +380,11 @@ def warm_nemotron_h_mamba_kernels(model: nn.Module) -> None:
             if weight.device.type == "cuda" and act_dtype in _SUPPORTED_KERNEL_DTYPES:
                 d_dtype = module.D.dtype if module.D.dtype in _SUPPORTED_KERNEL_DTYPES else act_dtype
                 bias_dtype = module.dt_bias.dtype if module.dt_bias.dtype in _SUPPORTED_KERNEL_DTYPES else act_dtype
-                warm_dtypes = {act_dtype, torch.bfloat16} if act_dtype == torch.float32 else {act_dtype}
+                warm_dtypes = (
+                    {torch.bfloat16}
+                    if act_dtype == torch.float32 and precision.strip().lower() == "auto"
+                    else ({act_dtype, torch.bfloat16} if act_dtype == torch.float32 else {act_dtype})
+                )
                 for warm_dtype in warm_dtypes:
                     mixer_layouts.add(
                         (
