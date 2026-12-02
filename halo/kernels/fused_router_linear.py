@@ -70,11 +70,11 @@ def _bf16_linear_fp32_out_fwd_kernel(
             other=0.0,
         )
         w_tile = tl.load(
-            w_ptr + offs_n[None, :] * stride_wn + offs_k[:, None] * stride_wk,
-            mask=k_mask[:, None] & n_mask[None, :],
+            w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+            mask=n_mask[:, None] & k_mask[None, :],
             other=0.0,
         )
-        acc += tl.dot(x_tile, w_tile, out_dtype=tl.float32)
+        acc += tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
 
     tl.store(
         out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
@@ -169,8 +169,8 @@ def _fp32_bf16_linear_bwd_dw_kernel(
         offs_m = m_off + tl.arange(0, BLOCK_T).to(tl.int64)
         m_mask = offs_m < m_end
         g_tile = tl.load(
-            dout_ptr + offs_m[None, :] * stride_gm + offs_n[:, None] * stride_gn,
-            mask=n_mask[:, None] & m_mask[None, :],
+            dout_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+            mask=m_mask[:, None] & n_mask[None, :],
             other=0.0,
         ).to(tl.float32)
         x_tile = tl.load(
@@ -178,7 +178,7 @@ def _fp32_bf16_linear_bwd_dw_kernel(
             mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        acc += tl.dot(g_tile, x_tile, input_precision="tf32", out_dtype=tl.float32)
+        acc += tl.dot(tl.trans(g_tile), x_tile, input_precision="tf32", out_dtype=tl.float32)
 
     tl.store(
         dw_partial_ptr + pid_s * stride_dws + offs_n[:, None] * stride_dwn + offs_k[None, :] * stride_dwk,

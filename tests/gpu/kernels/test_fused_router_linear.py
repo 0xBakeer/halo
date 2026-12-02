@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import statistics
-import time
 
 import torch
 import torch.nn.functional as F
@@ -111,21 +110,34 @@ def _bench(device: torch.device) -> dict[str, float]:
         w = torch.randn((128, 2688), device=device, dtype=torch.bfloat16)
         g = torch.randn((M, 128), device=device, dtype=torch.float32)
         for label, use_fused in (("eager", False), ("fused", True)):
-            times = []
-            for step in range(8):
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                xi = x.detach().clone().requires_grad_(True)
-                wi = w.detach().clone().requires_grad_(True)
+            xi = x.detach().clone().requires_grad_(True)
+            wi = w.detach().clone().requires_grad_(True)
+            for _ in range(3):
+                xi.grad = None
+                wi.grad = None
                 if use_fused:
                     out = fused_bf16_linear_fp32_out(xi, wi)
                 else:
                     with torch.amp.autocast("cuda", enabled=False):
                         out = F.linear(xi.float(), wi.float())
                 out.backward(g)
+            torch.cuda.synchronize()
+            times = []
+            for _ in range(10):
+                xi.grad = None
+                wi.grad = None
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                if use_fused:
+                    out = fused_bf16_linear_fp32_out(xi, wi)
+                else:
+                    with torch.amp.autocast("cuda", enabled=False):
+                        out = F.linear(xi.float(), wi.float())
+                out.backward(g)
+                end.record()
                 torch.cuda.synchronize()
-                if step >= 2:
-                    times.append((time.perf_counter() - t0) * 1e3)
+                times.append(start.elapsed_time(end))
             med = statistics.median(times)
             metrics[f"{label}_{M}_ms"] = round(med, 3)
             log(f"  router linear {label} M={M}: {med:.3f} ms")

@@ -45,6 +45,7 @@ _ALL_KERNELS = (
     mamba2_ssd._ssd_bwd_dB_kernel,
     mamba2_ssd._ssd_bwd_ddt_dA_dtbias_kernel,
     rms_norm_gated._grouped_rms_norm_gated_fwd_kernel,
+    rms_norm_gated._grouped_rms_norm_gated_bwd_dx_dw_kernel,
     rms_norm_gated._grouped_rms_norm_gated_bwd_dx_kernel,
     rms_norm_gated._grouped_rms_norm_gated_bwd_dw_partial_kernel,
 )

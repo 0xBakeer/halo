@@ -11,6 +11,7 @@ from halo.kernels import moe_permute
 from halo.kernels.moe_permute import (
     MoEGatherPermute,
     MoEWeightedUnpermute,
+    MoEWeightedUnpermuteSkipForward,
     build_inv_map,
     consume_verified_zero_padded,
     gather_reduce_rows,
@@ -252,6 +253,27 @@ def test_pad_rows_zero_triton_fallback():
     assert torch.count_nonzero(padded_strided[:, 2688:]) == 0
 
 
+def test_weighted_unpermute_skip_forward_matches_backward() -> None:
+    """Recompute-only unpermute skips forward gather-reduce while matching backward gradients bit-for-bit."""
+    for dtype in (torch.float32, torch.bfloat16):
+        gen = torch.Generator(device="cuda").manual_seed(91)
+        token_idx, inv_map = _routing(257, 6, 400, gen)
+        y = torch.randn((400, 2688), generator=gen, device="cuda", dtype=dtype)
+        w = torch.randn((400,), generator=gen, device="cuda", dtype=dtype)
+        grad_out = torch.randn((257, 2688), generator=gen, device="cuda", dtype=dtype)
+
+        y_ref, w_ref = y.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        MoEWeightedUnpermute.apply(y_ref, w_ref, token_idx, inv_map).backward(grad_out)
+
+        y_skip, w_skip = y.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        dummy = MoEWeightedUnpermuteSkipForward.apply(y_skip, w_skip, token_idx, inv_map.shape[0])
+        assert dummy.shape == (257, 2688) and dummy.untyped_storage().nbytes() == y.element_size()
+        dummy.backward(grad_out)
+
+        assert torch.equal(y_skip.grad, y_ref.grad)
+        assert torch.equal(w_skip.grad, w_ref.grad)
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -280,6 +302,11 @@ def run(ctx) -> dict:
     )
     record_check(checks, "zero_padded_gather_reduce_and_verification", test_zero_padded_gather_reduce_and_verification)
     record_check(checks, "pad_rows_zero_triton_fallback", test_pad_rows_zero_triton_fallback)
+    record_check(
+        checks,
+        "weighted_unpermute_skip_forward_matches_backward",
+        test_weighted_unpermute_skip_forward_matches_backward,
+    )
     return {"checks": checks}
 
 

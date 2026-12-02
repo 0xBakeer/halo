@@ -16,7 +16,12 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    MoEWeightedUnpermuteSkipForward,
+    warm_permute_kernels,
+)
 from halo.kernels.moe_route_sort import (
     RECEIVE_COUNTS_DISAGREE,
     replay_weight_sort,
@@ -269,6 +274,18 @@ class EPExpertComputeMixin:
             inv_map,
         )
         scope = active_recompute_scope() if self.ep_size > 1 else None
+        if (
+            scope is not None
+            and scope.is_recompute
+            and type(self)._compute_experts is EPExpertComputeMixin._compute_experts
+        ):
+            # ReplayCombineFunction discards the recomputed unpermuted tensor; skip the dead gather-reduce launch.
+            return MoEWeightedUnpermuteSkipForward.apply(
+                expert_out.to(output_dtype).contiguous(),
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map.shape[0],
+            )
         unpermute_pad = None if (scope is not None and scope.is_recompute) else wire_pad
         if unpermute_pad is not None and getattr(MoEWeightedUnpermute, "_supports_pad_to", False):
             return MoEWeightedUnpermute.apply(*unpermute_args, unpermute_pad)

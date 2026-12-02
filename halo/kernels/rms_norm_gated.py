@@ -10,20 +10,22 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 _MAX_BLOCK = 1024
-_DWEIGHT_SPLITS = 64
+_DWEIGHT_SPLITS = 128
+_FWD_ROWS_PER_CTA = 4
 
 
 def _group_block(group_size: int) -> int:
     return min(_MAX_BLOCK, triton.next_power_of_2(group_size))
 
 
-@triton.jit(do_not_specialize=["stride_xr", "stride_gr", "stride_or"])
+@triton.jit(do_not_specialize=["rows"])
 def _grouped_rms_norm_gated_fwd_kernel(
     x_ptr,
     gate_ptr,
     weight_ptr,
     out_ptr,
     rstd_ptr,
+    rows,
     stride_xr,
     stride_gr,
     stride_or,
@@ -34,14 +36,13 @@ def _grouped_rms_norm_gated_fwd_kernel(
     CAST_BEFORE_WEIGHT: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
-    row = pid // num_groups
-    group = pid - row * num_groups
-    x_base = row * stride_xr + group * group_size
-    g_base = row * stride_gr + group * group_size
-    o_base = row * stride_or + group * group_size
-    w_base = group * group_size
+    row_tile = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+    row_start = row_tile * ROWS_PER_CTA
+    row_end = tl.minimum(row_start + ROWS_PER_CTA, rows.to(tl.int64))
+    g_col_off = group * group_size
 
     x_dtype = x_ptr.dtype.element_ty
     out_dtype = out_ptr.dtype.element_ty
@@ -49,53 +50,131 @@ def _grouped_rms_norm_gated_fwd_kernel(
     if SINGLE_PASS:
         cols = tl.arange(0, BLOCK).to(tl.int64)
         mask = cols < group_size
-        x = tl.load(x_ptr + x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_GATE:
-            z = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
-            u = x * (z * tl.sigmoid(z))
-        else:
-            u = x
-        rstd = tl.rsqrt(tl.sum(u * u, axis=0) / group_size + eps)
-        tl.store(rstd_ptr + pid, rstd)
-        normed = u * rstd
-        if CAST_BEFORE_WEIGHT:
-            normed = normed.to(x_dtype).to(tl.float32)
-        w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_ptr + o_base + cols, (w * normed).to(out_dtype), mask=mask)
+        w = tl.load(weight_ptr + g_col_off + cols, mask=mask, other=0.0).to(tl.float32)
+        for row in range(row_start, row_end):
+            x_base = row * stride_xr + g_col_off
+            g_base = row * stride_gr + g_col_off
+            o_base = row * stride_or + g_col_off
+            x = tl.load(x_ptr + x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_GATE:
+                z = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+                u = x * (z * tl.sigmoid(z))
+            else:
+                u = x
+            rstd = tl.rsqrt(tl.sum(u * u, axis=0) / group_size + eps)
+            tl.store(rstd_ptr + row * num_groups + group, rstd)
+            normed = u * rstd
+            if CAST_BEFORE_WEIGHT:
+                normed = normed.to(x_dtype).to(tl.float32)
+            tl.store(out_ptr + o_base + cols, (w * normed).to(out_dtype), mask=mask)
         return
 
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, group_size, BLOCK):
-        cols = start + tl.arange(0, BLOCK).to(tl.int64)
-        mask = cols < group_size
-        x = tl.load(x_ptr + x_base + cols, mask=mask, other=0.0).to(tl.float32)
+    for row in range(row_start, row_end):
+        x_base = row * stride_xr + g_col_off
+        g_base = row * stride_gr + g_col_off
+        o_base = row * stride_or + g_col_off
+        squares = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, group_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK).to(tl.int64)
+            mask = cols < group_size
+            x = tl.load(x_ptr + x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_GATE:
+                z = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+                u = x * (z * tl.sigmoid(z))
+            else:
+                u = x
+            squares += u * u
+
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) / group_size + eps)
+        tl.store(rstd_ptr + row * num_groups + group, rstd)
+
+        for start in range(0, group_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK).to(tl.int64)
+            mask = cols < group_size
+            x = tl.load(x_ptr + x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_GATE:
+                z = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+                u = x * (z * tl.sigmoid(z))
+            else:
+                u = x
+            normed = u * rstd
+            if CAST_BEFORE_WEIGHT:
+                normed = normed.to(x_dtype).to(tl.float32)
+            w = tl.load(weight_ptr + g_col_off + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(out_ptr + o_base + cols, (w * normed).to(out_dtype), mask=mask)
+
+
+@triton.jit(do_not_specialize=["rows", "rows_per_split"])
+def _grouped_rms_norm_gated_bwd_dx_dw_kernel(
+    dy_ptr,
+    x_ptr,
+    gate_ptr,
+    weight_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dgate_ptr,
+    partial_dw_ptr,
+    rows,
+    rows_per_split,
+    stride_dyr,
+    stride_xr,
+    stride_gr,
+    stride_dxr,
+    stride_dgr,
+    hidden,
+    num_groups,
+    group_size,
+    HAS_GATE: tl.constexpr,
+    CAST_BEFORE_WEIGHT: tl.constexpr,
+    COMPUTE_DW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    split = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+    row_start = split * rows_per_split
+    row_end = tl.minimum(row_start + rows_per_split, rows.to(tl.int64))
+    g_col_off = group * group_size
+
+    cols = tl.arange(0, BLOCK).to(tl.int64)
+    mask = cols < group_size
+    w = tl.load(weight_ptr + g_col_off + cols, mask=mask, other=0.0).to(tl.float32)
+    x_dtype = x_ptr.dtype.element_ty
+    dx_dtype = dx_ptr.dtype.element_ty
+    dg_dtype = dgate_ptr.dtype.element_ty if HAS_GATE else dx_dtype
+    dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+
+    for row in range(row_start, row_end):
+        rstd = tl.load(rstd_ptr + row * num_groups + group)
+        dy = tl.load(dy_ptr + row * stride_dyr + g_col_off + cols, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + row * stride_xr + g_col_off + cols, mask=mask, other=0.0).to(tl.float32)
+        dy_w = dy * w
         if HAS_GATE:
-            z = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
-            u = x * (z * tl.sigmoid(z))
+            z = tl.load(gate_ptr + row * stride_gr + g_col_off + cols, mask=mask, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(z)
+            silu_z = z * sig
+            u = x * silu_z
+            coeff = rstd * rstd * rstd * tl.sum(dy_w * u, axis=0) / group_size
+            du = dy_w * rstd - u * coeff
+            dx = du * silu_z
+            dgate = du * x * (sig * (1.0 + z * (1.0 - sig)))
+            tl.store(dx_ptr + row * stride_dxr + g_col_off + cols, dx.to(dx_dtype), mask=mask)
+            tl.store(dgate_ptr + row * stride_dgr + g_col_off + cols, dgate.to(dg_dtype), mask=mask)
         else:
             u = x
-        squares += u * u
+            coeff = rstd * rstd * rstd * tl.sum(dy_w * u, axis=0) / group_size
+            du = dy_w * rstd - u * coeff
+            tl.store(dx_ptr + row * stride_dxr + g_col_off + cols, du.to(dx_dtype), mask=mask)
+        if COMPUTE_DW:
+            normed = u * rstd
+            if CAST_BEFORE_WEIGHT:
+                normed = normed.to(x_dtype).to(tl.float32)
+            dw_acc += dy * normed
 
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / group_size + eps)
-    tl.store(rstd_ptr + pid, rstd)
-
-    for start in range(0, group_size, BLOCK):
-        cols = start + tl.arange(0, BLOCK).to(tl.int64)
-        mask = cols < group_size
-        x = tl.load(x_ptr + x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_GATE:
-            z = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
-            u = x * (z * tl.sigmoid(z))
-        else:
-            u = x
-        normed = u * rstd
-        if CAST_BEFORE_WEIGHT:
-            normed = normed.to(x_dtype).to(tl.float32)
-        w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_ptr + o_base + cols, (w * normed).to(out_dtype), mask=mask)
+    if COMPUTE_DW:
+        tl.store(partial_dw_ptr + split * hidden + g_col_off + cols, dw_acc, mask=mask)
 
 
-@triton.jit(do_not_specialize=["stride_dyr", "stride_xr", "stride_gr", "stride_dxr", "stride_dgr"])
+@triton.jit
 def _grouped_rms_norm_gated_bwd_dx_kernel(
     dy_ptr,
     x_ptr,
@@ -190,7 +269,7 @@ def _grouped_rms_norm_gated_bwd_dx_kernel(
             tl.store(dx_ptr + dx_base + cols, du.to(dx_dtype), mask=mask)
 
 
-@triton.jit(do_not_specialize=["stride_dyr", "stride_xr", "stride_gr", "rows", "rows_per_split"])
+@triton.jit(do_not_specialize=["rows", "rows_per_split"])
 def _grouped_rms_norm_gated_bwd_dw_partial_kernel(
     dy_ptr,
     x_ptr,
@@ -285,12 +364,13 @@ class _GroupedRMSNormGated(torch.autograd.Function):
         rstd = torch.empty((rows * num_groups,), device=x_2d.device, dtype=torch.float32)
 
         block = _group_block(group_size)
-        _grouped_rms_norm_gated_fwd_kernel[(rows * num_groups,)](
+        _grouped_rms_norm_gated_fwd_kernel[(triton.cdiv(rows, _FWD_ROWS_PER_CTA), num_groups)](
             x_2d,
             g_2d,
             weight_c,
             out,
             rstd,
+            rows,
             x_2d.stride(0),
             g_2d.stride(0),
             out.stride(0),
@@ -301,6 +381,7 @@ class _GroupedRMSNormGated(torch.autograd.Function):
             CAST_BEFORE_WEIGHT=x_2d.dtype != torch.float32,
             SINGLE_PASS=group_size <= block,
             BLOCK=block,
+            ROWS_PER_CTA=_FWD_ROWS_PER_CTA,
             num_warps=4,
         )
         ctx.save_for_backward(x_2d, g_2d if gate is not None else None, weight_c, rstd)
@@ -325,6 +406,47 @@ class _GroupedRMSNormGated(torch.autograd.Function):
         g_arg = g_2d if has_gate else x_2d
 
         block = _group_block(group_size)
+        single_pass = group_size <= block
+        need_dw = bool(ctx.needs_input_grad[2])
+        dweight = None
+
+        if single_pass:
+            splits = min(_DWEIGHT_SPLITS, max(1, rows))
+            rows_per_split = triton.cdiv(rows, splits)
+            partial_dw = (
+                torch.empty((splits, hidden), device=x_2d.device, dtype=torch.float32)
+                if need_dw
+                else torch.empty((1,), device=x_2d.device, dtype=torch.float32)
+            )
+            _grouped_rms_norm_gated_bwd_dx_dw_kernel[(splits, num_groups)](
+                dy_2d,
+                x_2d,
+                g_arg,
+                weight_c,
+                rstd,
+                dx,
+                dgate,
+                partial_dw,
+                rows,
+                rows_per_split,
+                dy_2d.stride(0),
+                x_2d.stride(0),
+                g_arg.stride(0),
+                dx.stride(0),
+                dgate.stride(0),
+                hidden,
+                num_groups,
+                group_size,
+                HAS_GATE=has_gate,
+                CAST_BEFORE_WEIGHT=x_2d.dtype != torch.float32,
+                COMPUTE_DW=need_dw,
+                BLOCK=block,
+                num_warps=4,
+            )
+            if need_dw:
+                dweight = partial_dw.sum(dim=0).to(weight_c.dtype).view(weight_c.shape)
+            return dx.view(orig_shape), dgate.view(orig_shape) if has_gate else None, dweight, None, None
+
         _grouped_rms_norm_gated_bwd_dx_kernel[(rows * num_groups,)](
             dy_2d,
             x_2d,
@@ -341,13 +463,12 @@ class _GroupedRMSNormGated(torch.autograd.Function):
             num_groups,
             group_size,
             HAS_GATE=has_gate,
-            SINGLE_PASS=group_size <= block,
+            SINGLE_PASS=False,
             BLOCK=block,
             num_warps=4,
         )
 
-        dweight = None
-        if ctx.needs_input_grad[2]:
+        if need_dw:
             splits = min(_DWEIGHT_SPLITS, max(1, rows))
             rows_per_split = triton.cdiv(rows, splits)
             partial_dw = torch.empty((splits, hidden), device=x_2d.device, dtype=torch.float32)
