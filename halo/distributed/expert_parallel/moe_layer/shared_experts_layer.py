@@ -154,17 +154,20 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             and fused_router_linear_enabled()
             and self._uses_fused_bf16_router(flat)
         ):
-            slot = scope.slot(self, "topk")
-            if scope.is_recompute and "selected_logits" in slot:
+            slot = scope.slot(self, "router_selected")
+            if scope.is_recompute:
                 topk_indices = slot["topk_indices"]
                 selected_logits = fused_router_selected_recompute(
                     flat, self.gate.weight, topk_indices, slot["selected_logits"]
                 )
                 return topk_indices, self._finalize_topk_weights(self._routing_scores(selected_logits))
             router_logits = self._router_logits(flat).float()
-            topk_indices, topk_weights = self.route_tokens_to_experts(router_logits)
-            if not scope.is_recompute:
-                slot["selected_logits"] = router_logits.gather(1, topk_indices).detach()
+            scores = self._routing_scores(router_logits)
+            with torch.no_grad():
+                scores_for_select = self._selection_scores(scores)
+            topk_indices, topk_weights = self._group_limited_topk(scores_for_select, scores)
+            slot["topk_indices"] = topk_indices.detach()
+            slot["selected_logits"] = router_logits.gather(1, topk_indices).detach()
             return topk_indices, topk_weights
         return self.route_tokens_to_experts(self._router_logits(flat).float())
 
