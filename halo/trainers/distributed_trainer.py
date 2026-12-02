@@ -420,6 +420,12 @@ class DistributedTrainerMixin(
         # global grad norm and the ETP generation broadcast all read the process groups it holds.
         ep_layers = self._ep_layers()
         self._ep_config = ep_layers[0].ep_config if ep_layers else None
+        if (
+            self._ep_config is not None
+            and self._ep_config.runs_post_backward_sweep
+            and not self._ep_config.sweep_reduces_across_replicas
+        ):
+            self._ep_config.defer_dp_grad_hooks = True
 
         self._wrap_for_parallel_mode()
 

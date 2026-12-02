@@ -176,12 +176,27 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # One EP group: the combine already summed every rank's tokens across experts, so expert grads take only
+            # the divide. Power-of-two divisors have exact binary reciprocals (1/8 = 0.125), so _foreach_mul_ matches
+            # per-tensor div_ bit for bit while collapsing E*P launches into one; other divisors keep per-tensor div_.
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if expert_grads:
+                if expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0:
+                    torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
+                else:
+                    for grad in expert_grads:
+                        grad.div_(expert_divisor)
+            if getattr(ep_cfg, "defer_dp_grad_hooks", False):
+                ep_ids = self._get_ep_param_ids()
+                ep_dp_params = [param for param in world_params if id(param) in ep_ids]
+                ep_dp_grads = [param.grad for param in agree_grad_presence(ep_dp_params, ep_cfg.dp_scope_group)]
+                reduce_grads_bucketed(
+                    ep_dp_grads,
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:

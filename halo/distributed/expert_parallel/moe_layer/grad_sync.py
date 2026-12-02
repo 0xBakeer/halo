@@ -21,10 +21,13 @@ def should_sync_gradients() -> bool:
 
 def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], None]:
     """Router-param hook: ``all_reduce(SUM)`` over the DP-scope group (under PP this stage's rank block),
-    divided by its size ``stage_world_size``."""
+    divided by its size ``stage_world_size``. Skipped when the owning trainer arms ``defer_dp_grad_hooks`` to
+    reduce the same gradients in bucketed async collectives inside ``_run_deferred_grad_sweep``."""
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
 
     def router_grad_hook(param):
+        if getattr(ep_config, "defer_dp_grad_hooks", False):
+            return
         if param.grad is not None and should_sync_gradients():
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 

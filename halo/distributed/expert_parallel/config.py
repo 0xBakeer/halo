@@ -107,6 +107,9 @@ class EPConfig:
         self.runs_post_backward_sweep = self.sweep_reduces_across_replicas or (
             not self.experts_fsdp_managed and self.has_grad_sync_peers
         )
+        # Armed by DistributedTrainerMixin when it owns the single-group post-backward sweep, deferring the per-param
+        # router/replicated hooks into one bucketed async SUM/divisor reduction while standalone backward keeps inline sync.
+        self.defer_dp_grad_hooks = False
 
         scope_str = "node-local" if node_local else "cross-node"
         if is_global_main_process():

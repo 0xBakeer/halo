@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -395,6 +396,104 @@ def test_restore_time_zero_lr_step_does_not_run_the_sweep():
     fake._materializing_optimizer_state = False
     fake.optimizer.step()  # The first real step (clip disabled -> backstop path).
     assert calls == [1], "the first real step's sweep must still run exactly once"
+
+
+def test_router_hook_skips_inline_reduce_when_trainer_defers_dp_hooks():
+    """With ``defer_dp_grad_hooks`` armed, the trainer reduces router/shared grads bucketed in the sweep instead."""
+    hook = _router_hook_from(defer_dp_grad_hooks=True)
+    calls: list = []
+    param = nn.Parameter(torch.randn(2, 2))
+    param.grad = torch.randn(2, 2)
+    with (
+        patch(f"{_GS_MOD}.reduce_grad", lambda *args, **kwargs: calls.append((args, kwargs))),
+        patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
+    ):
+        hook(param)
+    assert calls == []
+
+
+def test_single_group_sweep_buckets_deferred_ep_dp_grads_with_sum_and_divisor():
+    """Single-group EP deferral reduces only EP non-expert params in canonical order with SUM + divisor."""
+    scope_group = object()
+    expert = nn.Parameter(torch.zeros(2))
+    router = nn.Parameter(torch.zeros(2))
+    shared = nn.Parameter(torch.zeros(2))
+    plain = nn.Parameter(torch.zeros(2))
+    model = nn.Module()
+    model.expert = expert
+    model.router = router
+    model.shared = shared
+    model.plain = plain
+    expert.grad = torch.full((2,), 16.0)
+    router.grad = torch.full((2,), 4.0)
+    shared.grad = torch.full((2,), 8.0)
+    plain.grad = torch.full((2,), 10.0)
+    host = SimpleNamespace(
+        _ep_config=SimpleNamespace(
+            sweep_reduces_across_replicas=False,
+            runs_post_backward_sweep=True,
+            defer_dp_grad_hooks=True,
+            expert_replica_group=None,
+            stage_world_size=8,
+            expert_tp_size=1,
+            fp32_grad_reduce=True,
+            dp_scope_group=scope_group,
+        ),
+        state=SimpleNamespace(global_step=0),
+        _get_sharded_expert_param_ids=lambda: {id(expert)},
+        _get_ep_param_ids=lambda: {id(expert), id(router), id(shared)},
+        _top_level_model=lambda: model,
+    )
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    recorded: list[tuple] = []
+    with (
+        patch(f"{_MIXIN_MOD}.agree_grad_presence", lambda params, group: list(params)),
+        patch(
+            f"{_MIXIN_MOD}.reduce_grads_bucketed",
+            lambda grads, **kwargs: recorded.append(([id(g) for g in grads], kwargs)),
+        ),
+    ):
+        DistributedTrainerMixin._run_deferred_grad_sweep(host)
+    assert torch.equal(expert.grad, torch.full((2,), 2.0))
+    assert recorded == [
+        (
+            [id(router.grad), id(shared.grad)],
+            {"op": dist.ReduceOp.SUM, "divisor": 8, "group": scope_group, "fp32": True},
+        )
+    ]
+
+
+def test_single_group_sweep_skips_dp_reduce_when_hooks_not_deferred():
+    """Standalone backward without trainer deferral already ran inline hooks, so the sweep divides experts only."""
+    expert = nn.Parameter(torch.zeros(2))
+    router = nn.Parameter(torch.zeros(2))
+    model = nn.Module()
+    model.expert = expert
+    model.router = router
+    expert.grad = torch.full((2,), 12.0)
+    router.grad = torch.full((2,), 4.0)
+    host = SimpleNamespace(
+        _ep_config=SimpleNamespace(
+            sweep_reduces_across_replicas=False,
+            runs_post_backward_sweep=True,
+            defer_dp_grad_hooks=False,
+            expert_replica_group=None,
+            stage_world_size=6,
+            expert_tp_size=1,
+            fp32_grad_reduce=True,
+            dp_scope_group=None,
+        ),
+        state=SimpleNamespace(global_step=0),
+        _get_sharded_expert_param_ids=lambda: {id(expert)},
+        _get_ep_param_ids=lambda: {id(expert), id(router)},
+        _top_level_model=lambda: model,
+    )
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    called: list = []
+    with patch(f"{_MIXIN_MOD}.reduce_grads_bucketed", lambda *args, **kwargs: called.append(args)):
+        DistributedTrainerMixin._run_deferred_grad_sweep(host)
+    assert torch.equal(expert.grad, torch.full((2,), 2.0))
+    assert called == []
 
 
 if __name__ == "__main__":
