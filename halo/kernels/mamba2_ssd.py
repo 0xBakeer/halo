@@ -2072,8 +2072,8 @@ def _ssd_forward_core(
             dt_out,
             dA_cumsum,
             states_in,
-            saved_cb,
         ),
+        saved_cb,
         init_c,
     )
 
@@ -2793,7 +2793,7 @@ class _Mamba2SSD(torch.autograd.Function):
             return empty_out
 
         needs_any_grad = any(ctx.needs_input_grad)
-        out, final_states, saved, init_c = _ssd_forward_core(
+        out, final_states, saved, saved_cb, init_c = _ssd_forward_core(
             hidden_states,
             dt,
             A,
@@ -2812,6 +2812,7 @@ class _Mamba2SSD(torch.autograd.Function):
         )
         if needs_any_grad:
             ctx.save_for_backward(*saved)
+            ctx._cached_cb_group = saved_cb
             ctx.chunk_size = chunk_size
             ctx.dt_softplus = dt_softplus
             ctx.dt_min = dt_min
@@ -2828,7 +2829,9 @@ class _Mamba2SSD(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, *grad_outputs):
-        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in, saved_cb = ctx.saved_tensors
+        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in = ctx.saved_tensors
+        saved_cb = getattr(ctx, "_cached_cb_group", None)
+        ctx._cached_cb_group = None
         dout = _ensure_last_contiguous(grad_outputs[0])
         dfinal = grad_outputs[1].contiguous() if (ctx.return_final_states and grad_outputs[1] is not None) else None
         dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit = _ssd_backward_core(
@@ -2914,7 +2917,7 @@ class _Mamba2SSDPackedXBC(torch.autograd.Function):
         B = xbc_c[..., d_inner : d_inner + gn].view(batch, seqlen, ngroups, dstate)
         C = xbc_c[..., d_inner + gn :].view(batch, seqlen, ngroups, dstate)
         needs_any_grad = any(ctx.needs_input_grad)
-        out, _final, saved, _init = _ssd_forward_core(
+        out, _final, saved, saved_cb, _init = _ssd_forward_core(
             x,
             dt,
             A,
@@ -2933,6 +2936,7 @@ class _Mamba2SSDPackedXBC(torch.autograd.Function):
         )
         if needs_any_grad:
             ctx.save_for_backward(*saved)
+            ctx._cached_cb_group = saved_cb
             ctx.chunk_size = chunk_size
             ctx.dt_softplus = dt_softplus
             ctx.dt_min = dt_min
@@ -2945,7 +2949,9 @@ class _Mamba2SSDPackedXBC(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
-        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in, saved_cb = ctx.saved_tensors
+        x, dt_in, A_c, B_in, C_in, D_c, bias_c, seq_c, dt_out, dA_cumsum, states_in = ctx.saved_tensors
+        saved_cb = getattr(ctx, "_cached_cb_group", None)
+        ctx._cached_cb_group = None
         dout = _ensure_last_contiguous(grad_output)
         batch, seqlen, nheads, headdim = x.shape
         ngroups, dstate = B_in.shape[2], B_in.shape[3]
