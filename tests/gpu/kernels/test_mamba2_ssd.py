@@ -33,6 +33,7 @@ _CROSSED_FLOOR = 5e-2
 
 _ALL_KERNELS = (
     mamba2_ssd._ssd_chunk_cumsum_fwd_kernel,
+    mamba2_ssd._ssd_cb_fwd_kernel,
     mamba2_ssd._ssd_chunk_state_fwd_kernel,
     mamba2_ssd._ssd_state_passing_fwd_kernel,
     mamba2_ssd._ssd_chunk_scan_fwd_kernel,
