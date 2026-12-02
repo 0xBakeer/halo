@@ -125,6 +125,60 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+@triton.jit(do_not_specialize=["n_slots", "n_valid"])
+def _scatter_weights_kernel(
+    weights_ptr,
+    dest_ptr,
+    out_ptr,
+    n_slots,
+    n_valid,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    in_bounds = idx < n_slots
+    d = tl.load(dest_ptr + idx, mask=in_bounds, other=n_valid).to(tl.int64)
+    valid = in_bounds & (d < n_valid)
+    w = tl.load(weights_ptr + idx, mask=valid, other=0.0)
+    tl.store(out_ptr + d, w, mask=valid)
+
+
+class _ReplayWeightSort(torch.autograd.Function):
+    """Differentiable weight-only permute using the cached integer ``dest`` plan from pass 1 of a GC recompute."""
+
+    @staticmethod
+    def forward(ctx, weights: torch.Tensor, dest: torch.Tensor, n_valid: int) -> torch.Tensor:
+        weights_c = weights.contiguous()
+        dest_c = dest.contiguous()
+        n_slots = weights_c.numel()
+        out = torch.empty(n_valid, dtype=weights_c.dtype, device=weights_c.device)
+        if n_valid > 0 and n_slots > 0:
+            if weights_c.is_cuda:
+                grid = (triton.cdiv(n_slots, _BLOCK_SLOTS),)
+                _scatter_weights_kernel[grid](weights_c, dest_c, out, n_slots, n_valid, BLOCK=_BLOCK_SLOTS)
+            else:
+                dest_i64 = dest_c.long()
+                valid = dest_i64 < n_valid
+                out[dest_i64[valid]] = weights_c.reshape(-1)[valid]
+        ctx.save_for_backward(dest_c)
+        ctx.weights_shape = weights.shape
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_sorted_weights: torch.Tensor | None):
+        if grad_sorted_weights is None:
+            return None, None, None
+        (dest,) = ctx.saved_tensors
+        idx = dest if dest.is_cuda else dest.long()
+        grad = F.pad(grad_sorted_weights, (0, 1)).gather(0, idx)
+        return grad.view(ctx.weights_shape), None, None
+
+
+@torch.compiler.disable
+def replay_weight_sort(weights: torch.Tensor, dest: torch.Tensor, n_valid: int) -> torch.Tensor:
+    """Apply a cached routing-sort ``dest`` plan to live gate ``weights`` while preserving router gradients."""
+    return _ReplayWeightSort.apply(weights, dest, n_valid)
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
@@ -173,13 +227,13 @@ class _CountingSort(torch.autograd.Function):
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
-        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
+        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, dest)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
-        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
 
     @staticmethod
-    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
+    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad, _dest_grad):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
@@ -192,13 +246,19 @@ class _CountingSort(torch.autograd.Function):
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
 # that change every step.
 @torch.compiler.disable
-def _counting_sort(
+def _counting_sort_with_plan(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ):
     return _CountingSort.apply(weights, experts, num_local_experts, counts)
 
 
-def _argsort_routing(
+def _counting_sort(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+):
+    return _counting_sort_with_plan(experts, weights, num_local_experts, counts)[:5]
+
+
+def _argsort_routing_with_plan(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ):
     """``counts`` sizes the compaction, None when every id is local."""
@@ -207,6 +267,7 @@ def _argsort_routing(
     flat_weights = weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
     valid = (flat_experts >= 0) & (flat_experts < num_local_experts)
+    valid_idx = None
     if counts is None:
         # An id outside the range would be sorted in as an expert of its own, misaligning the groups.
         torch._assert_async(valid.all(), NONLOCAL_EXPERT_ID_MESSAGE)
@@ -221,10 +282,32 @@ def _argsort_routing(
     order = torch.argsort(flat_experts, stable=True)
     sorted_expert_ids = flat_experts[order]
     sorted_token_idx = flat_token_idx[order]
+    n_valid = order.numel()
+    dest = torch.full((n_rows * top_k,), n_valid, dtype=torch.long, device=experts.device)
+    if n_valid > 0:
+        src_slots = order if valid_idx is None else valid_idx[order]
+        dest[src_slots] = torch.arange(n_valid, device=experts.device)
     # unique_consecutive(return_counts=True) would size its output from the run count.
     offs = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(torch.int32)
     inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
-    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
+    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map, dest
+
+
+def _argsort_routing(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+):
+    return _argsort_routing_with_plan(experts, weights, num_local_experts, counts)[:5]
+
+
+def sort_routing_with_plan(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Like :func:`sort_routing_by_expert`, also returning the flat per-slot destination map ``dest`` for GC replay."""
+    if counts is not None and len(counts) != num_local_experts:
+        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    if experts.is_cuda:
+        return _counting_sort_with_plan(experts, weights, num_local_experts, counts)
+    return _argsort_routing_with_plan(experts, weights, num_local_experts, counts)
 
 
 def sort_routing_by_expert(
@@ -250,5 +333,9 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
-    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
+    sorted_token_idx, sorted_weights, _e, _o, _i, dest = sort_routing_with_plan(
+        experts, weights, num_local_experts, counts
+    )
     torch.autograd.grad(sorted_weights.sum(), weights)
+    replayed = replay_weight_sort(weights, dest, sorted_token_idx.shape[0])
+    torch.autograd.grad(replayed.sum(), weights)

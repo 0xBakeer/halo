@@ -13,7 +13,7 @@ from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.families import gpt_oss as gpt_oss_layer
 from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer.compute import _WARMUP_TOKENS
-from halo.kernels import fused_glu, moe_permute, moe_route_sort
+from halo.kernels import fused_glu, fused_relu2, moe_permute, moe_route_sort
 from halo.kernels.lowp.spec import LowpSpec
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from tests.common.ep_stubs import StubEPLayerBase
@@ -176,12 +176,20 @@ def test_the_kernels_do_not_specialize_on_the_dispatch_row_count(subtests):
     rows = (
         (fused_glu._glu_fwd_kernel, "n_rows"),
         (fused_glu._glu_bwd_kernel, "n_rows"),
+        (fused_relu2._relu2_fwd_kernel, "n_rows"),
+        (fused_relu2._relu2_fwd_kernel, "width"),
+        (fused_relu2._relu2_bwd_kernel, "n_rows"),
+        (fused_relu2._relu2_bwd_kernel, "width"),
         (moe_permute._gather_reduce_kernel, "n_src"),
+        (moe_permute._gather_reduce_kernel, "out_stride"),
+        (moe_permute._pad_rows_kernel, "n_rows"),
         (moe_route_sort._histogram_kernel, "n_rows"),
         (moe_route_sort._scan_kernel, "n_blocks"),
         (moe_route_sort._scan_kernel, "n_valid"),
         (moe_route_sort._place_kernel, "n_rows"),
         (moe_route_sort._place_kernel, "n_valid"),
+        (moe_route_sort._scatter_weights_kernel, "n_slots"),
+        (moe_route_sort._scatter_weights_kernel, "n_valid"),
     )
     assert rows, "the sweep found no kernel argument"
     for kernel, row_count in rows:

@@ -16,6 +16,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag, env_str
+from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation, warm_fused_relu2_kernels
 from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, warm_mamba2_ssd_kernels
 from halo.kernels.rms_norm_gated import grouped_rms_norm_gated, warm_grouped_rms_norm_gated_kernels
 from halo.models.attention.tensor_memo import TensorMemo
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
 _NORM_FORWARD_ATTR = "_halo_mamba2_rms_norm_gated"
+_MLP_FORWARD_ATTR = "_halo_fused_relu2_mlp"
 _SUPPORTED_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _AUTO_SSD_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -361,10 +363,58 @@ def _patch_rms_norm_gated() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _mlp_uses_relu2(module: nn.Module) -> bool:
+    act_fn = getattr(module, "act_fn", None)
+    cached = getattr(module, "_halo_relu2_cache", None)
+    if cached is not None and cached[0] is act_fn:
+        return cached[1]
+    matched = is_relu2_activation(act_fn)
+    module._halo_relu2_cache = (act_fn, matched)
+    return matched
+
+
+def _patch_nemotron_h_mlp() -> None:
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    if getattr(mlp_cls.forward, _MLP_FORWARD_ATTR, False):
+        return
+    original = mlp_cls.forward
+
+    @functools.wraps(original)
+    def forward(self, x):
+        if (
+            fused_relu2_enabled()
+            and x.is_cuda
+            and x.numel() > 0
+            and x.dtype in _SUPPORTED_KERNEL_DTYPES
+            and not (
+                self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
+            )
+            and _mlp_uses_relu2(self)
+        ):
+            return self.down_proj(fused_relu2(self.up_proj(x)))
+        return original(self, x)
+
+    setattr(forward, _MLP_FORWARD_ATTR, True)
+    patch_layer_forward(mlp_cls, forward)
+
+
 def warm_nemotron_h_mamba_kernels(model: nn.Module) -> None:
-    """Compile Triton Mamba-2 SSD and grouped gated RMSNorm kernels for every CUDA mixer layout of ``model``.
-    Rank-local, no collective; a no-op with ``HALO_MAMBA2_KERNELS=0``."""
-    if not uses_mamba2_kernels() or not torch.cuda.is_available():
+    """Compile Triton Mamba-2 SSD, grouped gated RMSNorm, and fused relu2 kernels for every CUDA layout of ``model``.
+    Rank-local, no collective."""
+    if not torch.cuda.is_available():
+        return
+    if fused_relu2_enabled():
+        relu2_layouts: set[tuple] = set()
+        for module in model.modules():
+            if isinstance(module, nemotron_modeling.NemotronHMLP) and _mlp_uses_relu2(module):
+                up_w = getattr(getattr(module, "up_proj", None), "weight", None)
+                if up_w is not None and up_w.device.type == "cuda" and up_w.dtype in _SUPPORTED_KERNEL_DTYPES:
+                    warm_dtypes = {up_w.dtype, torch.bfloat16} if up_w.dtype == torch.float32 else {up_w.dtype}
+                    for warm_dtype in warm_dtypes:
+                        relu2_layouts.add((up_w.device, warm_dtype, up_w.shape[0]))
+        for device, dtype, width in sorted(relu2_layouts, key=str):
+            warm_fused_relu2_kernels(device, dtype, width)
+    if not uses_mamba2_kernels():
         return
     precision = resolve_mamba2_precision()
     mixer_layouts: set[tuple] = set()
@@ -474,6 +524,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -481,6 +532,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_rms_norm_gated()
+    _patch_nemotron_h_mlp()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_h_mamba_kernels)

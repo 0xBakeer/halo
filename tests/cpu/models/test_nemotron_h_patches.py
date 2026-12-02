@@ -37,6 +37,7 @@ _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM = nemotron_modeling.NemotronHRMSNormGated
+_MLP = nemotron_modeling.NemotronHMLP
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
@@ -45,6 +46,7 @@ _STOCK_ATTRIBUTES = {
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
     (_NORM, "forward"): _NORM.forward,
+    (_MLP, "forward"): _MLP.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }

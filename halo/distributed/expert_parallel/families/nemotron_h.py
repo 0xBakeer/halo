@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -30,6 +31,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         super()._adopt_expert_compute(original_layer, experts)
+        self._fused_relu2 = is_relu2_activation(self.act_fn)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
 
@@ -43,7 +45,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """Use the fused Triton relu2 kernel on CUDA (stays in input dtype); otherwise disable autocast so eager
+        relu2's square does not promote to fp32 where ``grouped_mm`` casts nothing back."""
+        if self._fused_relu2 and tokens.is_cuda and fused_relu2_enabled():
+            return fused_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 

@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.moe_permute import consume_verified_zero_padded, pad_rows_zero
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -236,6 +237,11 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def wire_padded_hidden(self) -> int | None:
+        """Padded feature width on the wire when this backend zero-pads hidden dims, else ``None``."""
+        return None
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -392,15 +398,18 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    @property
+    def wire_padded_hidden(self) -> int | None:
+        return self._padded_hidden if self._needs_pad else None
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width; re-views a verified zero-padded ``_gather_reduce`` buffer in
+        place with zero copy, otherwise pads in one coalesced Triton pass on CUDA."""
         if not self._needs_pad:
             return t
-        hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        out[..., :hidden].copy_(t)
-        out[..., hidden:].zero_()
-        return out
+        if consume_verified_zero_padded(t, self._padded_hidden):
+            return torch.as_strided(t, (t.shape[0], self._padded_hidden), (self._padded_hidden, 1))
+        return pad_rows_zero(t, self._padded_hidden)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""

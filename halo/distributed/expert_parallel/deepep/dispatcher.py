@@ -48,10 +48,19 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+def _prepare_wire_tensor(tensor: torch.Tensor, dispatcher: DeepEPDispatcher) -> torch.Tensor:
+    """Keep a pre-padded ``[:, :hidden]`` view strided at ``wire_padded_hidden`` intact so ``_ElasticBackend._pad`` can
+    re-view it in place without copying; materialize contiguity for every other input."""
+    padded = dispatcher.wire_padded_hidden
+    if padded is not None and tensor.is_cuda and tensor.ndim == 2 and tensor.stride() == (padded, 1):
+        return tensor
+    return tensor.contiguous()
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        _prepare_wire_tensor(grad_recv_x, ctx.dispatcher), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -94,7 +103,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
+        x = _prepare_wire_tensor(x, dispatcher)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
@@ -174,6 +183,10 @@ class DeepEPDispatcher:
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
+
+    @property
+    def wire_padded_hidden(self) -> int | None:
+        return self.backend.wire_padded_hidden if self.backend is not None else None
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →

@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -110,10 +111,33 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
         return router_logits.sigmoid()
 
+    def _gather_gate_scores(self, router_logits: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+        """Gate scores at ``topk_indices``. Elementwise sigmoid gathers first so GC recompute scores only the chosen
+        top-k entries; subclasses overriding ``_routing_scores`` with cross-expert transforms (e.g. softmax) score all
+        logits first."""
+        if type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores:
+            return router_logits.gather(1, topk_indices).sigmoid()
+        return self._routing_scores(router_logits).gather(1, topk_indices)
+
+    def _finalize_topk_weights(self, gate_scores: torch.Tensor) -> torch.Tensor:
+        if self.norm_topk_prob:
+            gate_scores = self._renormalize_topk_weights(gate_scores)
+        return gate_scores * self.routed_scaling_factor
+
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select on the biased scores; weights read the unbiased ones."""
+        """Select on the biased scores; weights read the unbiased ones. Under a checkpoint recompute, replays pass 1's
+        ``topk_indices`` and recomputes only the differentiable gate weights on live ``router_logits``."""
+        scope = active_recompute_scope()
+        if scope is not None:
+            slot = scope.slot(self, "topk")
+            if scope.is_recompute:
+                topk_indices = slot["topk_indices"]
+                return topk_indices, self._finalize_topk_weights(self._gather_gate_scores(router_logits, topk_indices))
         scores = self._routing_scores(router_logits)
-        return self._group_limited_topk(self._selection_scores(scores), scores)
+        topk_indices, topk_weights = self._group_limited_topk(self._selection_scores(scores), scores)
+        if scope is not None:
+            slot["topk_indices"] = topk_indices.detach()
+        return topk_indices, topk_weights
 
     def _group_limited_topk(
         self, scores_for_select: torch.Tensor, gate_scores: torch.Tensor
@@ -132,8 +156,5 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
 
         topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
         topk_indices = self._apply_routing_replay(topk_indices)
-        topk_weights = gate_scores.gather(1, topk_indices)
-        if self.norm_topk_prob:
-            topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
+        topk_weights = self._finalize_topk_weights(gate_scores.gather(1, topk_indices))
         return topk_indices, topk_weights

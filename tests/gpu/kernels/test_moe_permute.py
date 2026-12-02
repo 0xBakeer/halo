@@ -8,7 +8,14 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    build_inv_map,
+    consume_verified_zero_padded,
+    gather_reduce_rows,
+    pad_rows_zero,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -171,6 +178,65 @@ def test_one_compile_serves_every_row_count():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row count compiled a new binary"
 
 
+def test_zero_padded_gather_reduce_and_verification():
+    """``pad_to`` writes zero-padded rows directly in ``_gather_reduce_kernel``; the verification tag accepts only an
+    unmutated one-shot match and rejects in-place edits or second consumption."""
+    generator = torch.Generator(device="cuda").manual_seed(99)
+    n_tokens, top_k, hidden, padded = 131, 6, 2688, 2816
+    n_sorted = n_tokens * top_k // 3
+    token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+    src = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(n_sorted, generator=generator, device="cuda", dtype=torch.bfloat16)
+
+    # Poison allocator memory with non-zero bytes so missing tail zeros surface immediately.
+    poison = torch.full((4 * 1024 * 1024,), 7.0, device="cuda", dtype=torch.bfloat16)
+    del poison
+
+    ref = gather_reduce_rows(src, inv_map, weights)
+    view = gather_reduce_rows(src, inv_map, weights, pad_to=padded)
+    assert view.shape == (n_tokens, hidden) and view.stride() == (padded, 1)
+    assert torch.equal(view, ref)
+    assert consume_verified_zero_padded(view, padded)
+    full = torch.as_strided(view, (n_tokens, padded), (padded, 1))
+    assert torch.equal(full[:, :hidden], ref)
+    assert torch.count_nonzero(full[:, hidden:]) == 0
+    # One-shot consumption prevents stale pointer reuse from passing a second time.
+    assert not consume_verified_zero_padded(view, padded)
+
+    # Mutating the view increments _version and forces the verification check to reject it.
+    view2 = gather_reduce_rows(src, inv_map, weights, pad_to=padded)
+    view2.mul_(1.0)
+    assert not consume_verified_zero_padded(view2, padded)
+
+    # Autograd round trip through MoEGatherPermute / MoEWeightedUnpermute with pad_to.
+    tokens = torch.randn(
+        n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    eo = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = weights.clone().requires_grad_(True)
+    perm = MoEGatherPermute.apply(tokens, token_idx, inv_map, padded)
+    unperm = MoEWeightedUnpermute.apply(eo, w, token_idx, inv_map, padded)
+    assert consume_verified_zero_padded(unperm, padded)
+    (perm.sum() + unperm.sum()).backward()
+    assert tokens.grad.stride() == (padded, 1)
+    assert consume_verified_zero_padded(tokens.grad, padded)
+
+
+def test_pad_rows_zero_triton_fallback():
+    """One-pass Triton zero-pad handles contiguous, row-strided, 3D, and empty inputs."""
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    for shape in ((37, 2688), (0, 2688), (3, 5, 2688)):
+        t = torch.randn(shape, generator=generator, device="cuda", dtype=torch.bfloat16)
+        padded = pad_rows_zero(t, 2816)
+        assert padded.shape == (*shape[:-1], 2816)
+        assert torch.equal(padded[..., :2688], t)
+        assert torch.count_nonzero(padded[..., 2688:]) == 0
+    wide = torch.randn(19, 3000, generator=generator, device="cuda", dtype=torch.bfloat16)[:, :2688]
+    padded_strided = pad_rows_zero(wide, 2816)
+    assert torch.equal(padded_strided[:, :2688], wide)
+    assert torch.count_nonzero(padded_strided[:, 2688:]) == 0
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -197,6 +263,8 @@ def run(ctx) -> dict:
         "one_backward_compile_serves_every_gradient_row_stride",
         test_one_backward_compile_serves_every_gradient_row_stride,
     )
+    record_check(checks, "zero_padded_gather_reduce_and_verification", test_zero_padded_gather_reduce_and_verification)
+    record_check(checks, "pad_rows_zero_triton_fallback", test_pad_rows_zero_triton_fallback)
     return {"checks": checks}
 
 
