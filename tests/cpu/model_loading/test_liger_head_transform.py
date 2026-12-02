@@ -120,5 +120,41 @@ def test_nemotrons_unfused_logits_stay_in_the_dtype_its_head_returns(monkeypatch
     assert uncast.logits.dtype == torch.bfloat16, "the cast is not what keeps them in fp32"
 
 
+def test_sync_free_flce_backward_patch_scales_without_torch_equal(monkeypatch):
+    """Installed idempotently; delegates off-CUDA while scaling CUDA grads via ``_foreach_mul_`` without syncing."""
+    orig = cross_entropy.liger_flce.fused_linear_cross_entropy_backward
+    cross_entropy.patch_fused_linear_cross_entropy_backward()
+    patched = cross_entropy.liger_flce.fused_linear_cross_entropy_backward
+    cross_entropy.patch_fused_linear_cross_entropy_backward()
+    assert cross_entropy.liger_flce.fused_linear_cross_entropy_backward is patched
+
+    class _CudaView(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    called_equal = []
+    foreach_calls = []
+    monkeypatch.setattr(torch, "equal", lambda *args, **kwargs: called_equal.append(args) or False)
+
+    def _fake_foreach_mul_(tensors, scalar):
+        foreach_calls.append([t.dtype for t in tensors])
+        for tensor in tensors:
+            tensor.as_subclass(torch.Tensor).mul_(scalar.as_subclass(torch.Tensor))
+
+    monkeypatch.setattr(torch, "_foreach_mul_", _fake_foreach_mul_)
+    gi = torch.ones((2, 4), dtype=torch.bfloat16).as_subclass(_CudaView)
+    gw = torch.full((6, 4), 2.0, dtype=torch.float32).as_subclass(_CudaView)
+    go = torch.tensor(0.25, dtype=torch.float32).as_subclass(_CudaView)
+    with torch.no_grad():
+        out_i, out_w, out_b = patched(go, gi, gw, None)
+    assert called_equal == []
+    assert foreach_calls == [[torch.bfloat16], [torch.float32]]
+    assert out_b is None
+    assert torch.allclose(out_i.as_subclass(torch.Tensor), torch.full((2, 4), 0.25, dtype=torch.bfloat16))
+    assert torch.allclose(out_w.as_subclass(torch.Tensor), torch.full((6, 4), 0.5, dtype=torch.float32))
+    monkeypatch.setattr(cross_entropy.liger_flce, "fused_linear_cross_entropy_backward", orig)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

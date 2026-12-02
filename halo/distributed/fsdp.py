@@ -43,8 +43,10 @@ logger = logging.getLogger(__name__)
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
-LAYERS_PER_UNIT = 2
+# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. A per-unit parameter ceiling keeps
+# large dense layers at 1-2 per unit (~1 GiB fp32 reduce-scatter) while letting light EP/hybrid layers coalesce.
+LAYERS_PER_UNIT = 8
+MAX_UNIT_PARAMS = 250_000_000
 
 
 class IdentityParamSet:
@@ -196,25 +198,38 @@ def _layer_units(
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    *,
+    max_unit_params: int = MAX_UNIT_PARAMS,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    """Indices of consecutive decoder layers, up to ``layers_per_unit`` and ``max_unit_params`` managed parameters per
+    unit. A layer whose trainable dtype (outside ``splits`` and ``left_out``) differs from its unit's opens the next,
+    since FSDP2 asserts one per group, and so does a layer called a different number of times per forward (``calls``,
+    a looped model's loop bound): the unit's hooks gather at its first layer and reduce after its last, which a layer
+    called alone between them would skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    unit_params = 0
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
-        dtypes = {
-            p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
-        }
+        managed = [p for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split]
+        dtypes = {p.dtype for p in managed}
+        layer_params = sum(p.numel() for p in managed)
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        within_budget = not units or unit_params + layer_params <= max_unit_params
+        if (
+            units
+            and len(units[-1]) < layers_per_unit
+            and len(unit_dtypes | dtypes) <= 1
+            and same_calls
+            and within_budget
+        ):
             units[-1].append(index)
             unit_dtypes |= dtypes
+            unit_params += layer_params
         else:
             units.append([index])
             unit_dtypes = dtypes
+            unit_params = layer_params
     return units
 
 

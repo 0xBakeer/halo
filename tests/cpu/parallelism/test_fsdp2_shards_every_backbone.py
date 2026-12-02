@@ -155,5 +155,26 @@ def test_the_refusal_fires_before_anything_is_wrapped():
     assert calls == [], f"wrapped {len(calls)} module(s) before refusing"
 
 
+def test_layer_units_respects_layer_cap_and_parameter_budget():
+    """Light layers coalesce up to LAYERS_PER_UNIT (8), while heavy layers split under MAX_UNIT_PARAMS."""
+    light = [nn.Linear(8, 8, bias=False) for _ in range(10)]
+    empty_splits = [[] for _ in light]
+    empty_left_out = [IdentityParamSet() for _ in light]
+    units_light = fsdp._layer_units(light, empty_splits, empty_left_out, fsdp.LAYERS_PER_UNIT)
+    assert units_light == [list(range(8)), [8, 9]]
+
+    # 64 params per layer, cap 150 -> at most 2 layers per unit.
+    units_capped = fsdp._layer_units(
+        light[:5], empty_splits[:5], empty_left_out[:5], fsdp.LAYERS_PER_UNIT, max_unit_params=150
+    )
+    assert units_capped == [[0, 1], [2, 3], [4]]
+
+    # A single layer exceeding the budget still gets its own unit without merging with neighbors.
+    units_oversized = fsdp._layer_units(
+        light[:3], empty_splits[:3], empty_left_out[:3], fsdp.LAYERS_PER_UNIT, max_unit_params=32
+    )
+    assert units_oversized == [[0], [1], [2]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

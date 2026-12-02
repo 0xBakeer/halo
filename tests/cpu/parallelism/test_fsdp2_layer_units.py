@@ -597,7 +597,7 @@ def test_units_on_hsdp_and_tp_meshes_train_bit_for_bit(mesh_4_runs, mesh, case):
         _assert_same_training(rank_runs, f"{mesh}|{case.name}")
 
 
-@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1], [2, 3]]), (True, [[0], [1], [2], [3]])])
+@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1, 2, 3]]), (True, [[0], [1], [2], [3]])])
 def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh, raf, expected):
     """ZeRO-3's backward would hold the running and the prefetched unit gathered."""
     model, _ = _build(Case(gc="off"), None)

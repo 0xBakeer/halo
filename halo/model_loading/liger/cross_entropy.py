@@ -9,6 +9,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from liger_kernel.ops import fused_linear_cross_entropy as liger_flce
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -19,10 +20,15 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_e
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+from halo.models.upstream.upstream_guard import (
+    resolve_cache_name,
+    takes_legacy_cache_names,
+    verify_upstream_parameters,
+)
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_FLCE_BWD_ATTR = "_halo_sync_free_flce_backward"
 
 
 @functools.lru_cache(maxsize=1)
@@ -87,9 +93,46 @@ _LOSS_UTILS_NN = _AttributeOverride(
 )
 
 
+def patch_fused_linear_cross_entropy_backward() -> None:
+    """Replace Liger's ``torch.equal(grad_output, 1.0)`` host sync in ``fused_linear_cross_entropy_backward`` with
+    device-side ``torch._foreach_mul_`` grouped by dtype (bit-exact at ``grad_output == 1.0`` and sync-free under
+    ``num_items_in_batch`` scaling). Idempotent."""
+    original = liger_flce.fused_linear_cross_entropy_backward
+    if getattr(original, _FLCE_BWD_ATTR, False):
+        return
+    verify_upstream_parameters(
+        original,
+        ("grad_output", "grad_input", "grad_weight", "grad_bias"),
+        "patch_fused_linear_cross_entropy_backward",
+    )
+
+    @functools.wraps(original)
+    def sync_free_flce_backward(grad_output, grad_input, grad_weight, grad_bias):
+        if (
+            grad_input is not None
+            and grad_input.is_cuda
+            and grad_output.is_cuda
+            and grad_output.ndim == 0
+            and not torch.is_grad_enabled()
+        ):
+            by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+            for grad in (grad_input, grad_weight, grad_bias):
+                if grad is not None:
+                    by_dtype.setdefault(grad.dtype, []).append(grad)
+            for bucket in by_dtype.values():
+                torch._foreach_mul_(bucket, grad_output)
+            return grad_input, grad_weight, grad_bias
+        return original(grad_output, grad_input, grad_weight, grad_bias)
+
+    setattr(sync_free_flce_backward, _FLCE_BWD_ATTR, True)
+    liger_flce.fused_linear_cross_entropy_backward = sync_free_flce_backward
+
+
 def patch_loss_utils_cross_entropy() -> None:
-    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
+    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger and remove FLCE's backward sync.
+    Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    patch_fused_linear_cross_entropy_backward()
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
@@ -163,6 +206,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
     objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
     backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    patch_fused_linear_cross_entropy_backward()
 
     @takes_legacy_cache_names
     def lce_forward(
