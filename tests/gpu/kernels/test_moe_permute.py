@@ -209,17 +209,32 @@ def test_zero_padded_gather_reduce_and_verification():
     assert not consume_verified_zero_padded(view2, padded)
 
     # Autograd round trip through MoEGatherPermute / MoEWeightedUnpermute with pad_to.
+    # Wrap tokens in a passthrough Function (modeling _DeepEPDispatch) because PyTorch's leaf
+    # AccumulateGrad clones non-contiguous grads back to the leaf's stride before storing .grad.
+    captured: list[torch.Tensor] = []
+
+    class _CaptureGrad(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor) -> torch.Tensor:
+            captured.append(grad_out)
+            return grad_out
+
     tokens = torch.randn(
         n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
     eo = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = weights.clone().requires_grad_(True)
-    perm = MoEGatherPermute.apply(tokens, token_idx, inv_map, padded)
+    perm = MoEGatherPermute.apply(_CaptureGrad.apply(tokens), token_idx, inv_map, padded)
     unperm = MoEWeightedUnpermute.apply(eo, w, token_idx, inv_map, padded)
     assert consume_verified_zero_padded(unperm, padded)
     (perm.sum() + unperm.sum()).backward()
-    assert tokens.grad.stride() == (padded, 1)
-    assert consume_verified_zero_padded(tokens.grad, padded)
+    assert len(captured) == 1
+    assert captured[0].stride() == (padded, 1)
+    assert consume_verified_zero_padded(captured[0], padded)
 
 
 def test_pad_rows_zero_triton_fallback():
