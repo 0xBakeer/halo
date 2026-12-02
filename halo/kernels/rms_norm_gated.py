@@ -354,8 +354,9 @@ class _GroupedRMSNormGated(torch.autograd.Function):
         )
         # Compact a strided view (e.g. a split of in_proj's output) only when autograd saves it for backward, so
         # saved_tensors does not pin projected_states without paying a copy during no_grad / GC pass 1.
+        # Use clone(contiguous_format) because PyTorch treats 1-row strided views as contiguous (no-op on .contiguous()).
         if needs_bwd and gate is not None and g_2d.stride(0) > hidden:
-            g_2d = g_2d.contiguous()
+            g_2d = g_2d.clone(memory_format=torch.contiguous_format)
         weight_c = weight.contiguous()
         rows = x_2d.shape[0]
         num_groups = hidden // group_size
@@ -363,6 +364,9 @@ class _GroupedRMSNormGated(torch.autograd.Function):
         out = torch.empty((rows, hidden), device=x_2d.device, dtype=out_dtype)
         rstd = torch.empty((rows * num_groups,), device=x_2d.device, dtype=torch.float32)
 
+        x_stride = hidden if rows == 1 else x_2d.stride(0)
+        g_stride = hidden if rows == 1 else g_2d.stride(0)
+        o_stride = hidden if rows == 1 else out.stride(0)
         block = _group_block(group_size)
         _grouped_rms_norm_gated_fwd_kernel[(triton.cdiv(rows, _FWD_ROWS_PER_CTA), num_groups)](
             x_2d,
@@ -371,9 +375,9 @@ class _GroupedRMSNormGated(torch.autograd.Function):
             out,
             rstd,
             rows,
-            x_2d.stride(0),
-            g_2d.stride(0),
-            out.stride(0),
+            x_stride,
+            g_stride,
+            o_stride,
             num_groups,
             group_size,
             eps,
@@ -410,6 +414,12 @@ class _GroupedRMSNormGated(torch.autograd.Function):
         need_dw = bool(ctx.needs_input_grad[2])
         dweight = None
 
+        dy_stride = hidden if rows == 1 else dy_2d.stride(0)
+        x_stride = hidden if rows == 1 else x_2d.stride(0)
+        g_stride = hidden if rows == 1 else g_arg.stride(0)
+        dx_stride = hidden if rows == 1 else dx.stride(0)
+        dg_stride = hidden if rows == 1 else dgate.stride(0)
+
         if single_pass:
             splits = min(_DWEIGHT_SPLITS, max(1, rows))
             rows_per_split = triton.cdiv(rows, splits)
@@ -429,11 +439,11 @@ class _GroupedRMSNormGated(torch.autograd.Function):
                 partial_dw,
                 rows,
                 rows_per_split,
-                dy_2d.stride(0),
-                x_2d.stride(0),
-                g_arg.stride(0),
-                dx.stride(0),
-                dgate.stride(0),
+                dy_stride,
+                x_stride,
+                g_stride,
+                dx_stride,
+                dg_stride,
                 hidden,
                 num_groups,
                 group_size,
