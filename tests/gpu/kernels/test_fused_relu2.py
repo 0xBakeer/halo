@@ -101,7 +101,8 @@ def check_one_compile_serves_all_shapes(device: torch.device) -> None:
     assert warm_fwd == 1 and warm_bwd == 1
     for rows, width in ((1, 1856), (17, 3712), (513, 100), (64, 1025)):
         x = torch.randn(rows, width, device=device, dtype=torch.bfloat16, requires_grad=True)
-        fused_relu2(x).sum().backward()
+        out = fused_relu2(x)
+        out.backward(torch.ones_like(out))
     assert len(fwd.device_caches[device.index][0]) == warm_fwd, "fwd recompiled across shapes"
     assert len(bwd.device_caches[device.index][0]) == warm_bwd, "bwd recompiled across shapes"
 

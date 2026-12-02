@@ -205,4 +205,6 @@ def warm_fused_relu2_kernels(device: torch.device, dtype: torch.dtype, width: in
         torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
     ):
         x = torch.zeros((16, width), device=device, dtype=dtype, requires_grad=True)
-        torch.autograd.grad(_FusedReLU2.apply(x).sum(), x)
+        out = _FusedReLU2.apply(x)
+        # Pass a contiguous grad_output matching training backward (grouped_mm / nn.Linear) so the 1D backward warms.
+        torch.autograd.grad(out, x, grad_outputs=torch.ones_like(out))
