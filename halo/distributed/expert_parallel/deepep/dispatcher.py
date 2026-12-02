@@ -6,6 +6,7 @@ import contextlib
 import logging
 import sys
 import weakref
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -19,7 +20,8 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
+from halo.env import env_flag, env_non_negative_int
+from halo.models.gradient_checkpointing import active_recompute_scope, current_graph_task, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
 
@@ -28,6 +30,109 @@ logger = logging.getLogger(__name__)
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
 _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+_combine_prefetch_streams: dict[int, torch.cuda.Stream] = {}
+_prefetch_callback_graph_id: dict[int, int] = {}
+_COMBINE_PREFETCH_COUNTERS: dict[str, int] = {"launched": 0, "consumed": 0, "fallback": 0}
+
+
+def combine_prefetch_enabled() -> bool:
+    """Read per call so tests and A/B runs can toggle ``HALO_EP_COMBINE_PREFETCH`` without reinstalling."""
+    return env_flag("HALO_EP_COMBINE_PREFETCH", True)
+
+
+def combine_prefetch_min_tokens() -> int:
+    """Minimum token count for async Pass-2 ``combine_backward`` prefetch."""
+    return env_non_negative_int("HALO_EP_COMBINE_PREFETCH_MIN_TOKENS", 2048)
+
+
+def _get_combine_prefetch_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _combine_prefetch_streams.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=idx)
+        _combine_prefetch_streams[idx] = stream
+    return stream
+
+
+def wait_combine_prefetch_stream() -> None:
+    """Synchronize the current stream with any active ``combine_backward`` prefetch stream on this device."""
+    if not _combine_prefetch_streams or not torch.cuda.is_available():
+        return
+    idx = torch.cuda.current_device()
+    comm = _combine_prefetch_streams.get(idx)
+    if comm is not None:
+        torch.cuda.current_stream(idx).wait_stream(comm)
+
+
+class PrefetchedCombineBwd(NamedTuple):
+    dispatcher: DeepEPDispatcher
+    handle: object
+    grad_x: torch.Tensor
+    done_event: torch.cuda.Event | None
+    src_ptr: int
+    src_ver: int
+    src_numel: int
+    src_dtype: torch.dtype
+
+
+def drain_prefetched_combine_bwd(prefetched: PrefetchedCombineBwd) -> None:
+    """Ensure the prefetch stream finished using the shared DeepEP arena and hand tensor lifetime to current stream."""
+    if prefetched.done_event is not None:
+        cur = torch.cuda.current_stream(prefetched.grad_x.device)
+        cur.wait_event(prefetched.done_event)
+        prefetched.grad_x.record_stream(cur)
+
+
+def launch_combine_backward_prefetch(
+    dispatcher: DeepEPDispatcher,
+    handle: object,
+    grad_output: torch.Tensor,
+    expected_shape: tuple[int, ...],
+    expected_dtype: torch.dtype,
+) -> tuple[PrefetchedCombineBwd | None, object, torch.Tensor | None]:
+    """Launch ``combine_backward`` ahead of Pass-2 recompute on a dedicated comm stream so NVLink dispatch overlaps
+    with Pass-2 MoE compute without Pass-2 rank-imbalance barrier skew. Never enqueues post-dispatch kernels on the
+    comm stream (preserves ``CUDA_DEVICE_MAX_CONNECTIONS=1`` FIFO concurrency)."""
+    if tuple(grad_output.shape) != expected_shape or grad_output.dtype != expected_dtype:
+        return None, None, None
+    replacement: torch.Tensor | None = None
+    if grad_output.is_contiguous():
+        grad_c = grad_output
+    else:
+        grad_c = grad_output.contiguous()
+        replacement = grad_c
+    grad_2d = grad_c.view(-1, grad_c.shape[-1])
+    done_event: torch.cuda.Event | None = None
+    if grad_2d.is_cuda:
+        dev = grad_2d.device
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        cur = torch.cuda.current_stream(dev)
+        comm = _get_combine_prefetch_stream(dev)
+        comm.wait_stream(cur)
+        grad_2d.record_stream(comm)
+        with torch.cuda.stream(comm):
+            grad_x = dispatcher.backend.combine_backward(grad_2d, handle)
+            done_event = torch.cuda.Event()
+            done_event.record(comm)
+        graph_id = current_graph_task()
+        if graph_id != -1 and _prefetch_callback_graph_id.get(idx) != graph_id:
+            _prefetch_callback_graph_id[idx] = graph_id
+            torch.autograd.Variable._execution_engine.queue_callback(wait_combine_prefetch_stream)
+    else:
+        grad_x = dispatcher.backend.combine_backward(grad_2d, handle)
+    _COMBINE_PREFETCH_COUNTERS["launched"] += 1
+    prefetched = PrefetchedCombineBwd(
+        dispatcher=dispatcher,
+        handle=handle,
+        grad_x=grad_x,
+        done_event=done_event,
+        src_ptr=grad_2d.data_ptr(),
+        src_ver=grad_2d._version,
+        src_numel=grad_2d.numel(),
+        src_dtype=grad_2d.dtype,
+    )
+    return prefetched, drain_prefetched_combine_bwd, replacement
 
 
 def _deterministic_dispatch() -> bool:
@@ -146,15 +251,34 @@ class ReplayCombineFunction(torch.autograd.Function):
     """A combine replayed from its cached result during the GC recompute; its backward is the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x):
+    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, prefetched=None):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.prefetched = prefetched
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None
+        prefetched = ctx.prefetched
+        ctx.prefetched = None
+        if prefetched is not None and prefetched.dispatcher is ctx.dispatcher and prefetched.handle is ctx.handle:
+            # Always wait before any fallback dispatch so the shared DeepEP arena is guaranteed idle.
+            drain_prefetched_combine_bwd(prefetched)
+            if (
+                grad_combined_x.is_contiguous()
+                and grad_combined_x.data_ptr() == prefetched.src_ptr
+                and grad_combined_x._version == prefetched.src_ver
+                and grad_combined_x.numel() == prefetched.src_numel
+                and grad_combined_x.dtype == prefetched.src_dtype
+            ):
+                _COMBINE_PREFETCH_COUNTERS["consumed"] += 1
+                grad_x = prefetched.grad_x
+                if grad_x.dtype != ctx.input_dtype:
+                    grad_x = grad_x.to(ctx.input_dtype)
+                return grad_x, None, None, None, None, None
+            _COMBINE_PREFETCH_COUNTERS["fallback"] += 1
+        return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -252,9 +376,11 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            prefetched = scope.consume_prefetched_combine_bwd()
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], prefetched)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot["combined"] = combined.detach()
+        scope.record_combine_for_prefetch(self, handle)
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:
@@ -284,6 +410,7 @@ def destroy_all_dispatchers() -> None:
     ``HALO_DEEPEP_GPU_TIMEOUT_SECONDS`` spin of ``buffer.destroy()``; a MoE-less pipeline stage enters it too.
     Dispatchers only drop claims and arenas free in build order, since live dispatchers depend on each rank's GC and a
     free on the last claim would spin ranks in different barriers."""
+    wait_combine_prefetch_stream()
     barrier()
     for dispatcher in list(_live_dispatchers.values()):
         dispatcher.destroy(free_buffer=False)

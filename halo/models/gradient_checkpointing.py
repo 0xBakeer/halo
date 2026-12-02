@@ -42,6 +42,11 @@ class RecomputeScope:
         "is_reentrant",
         "discarded_tail_linears",
         "discard_tail_add",
+        "_blocks_in_pass",
+        "_combines_in_pass",
+        "_last_combine",
+        "_combine_prefetch_launcher",
+        "_prefetched_combine_bwd",
     )
 
     def __init__(self):
@@ -54,10 +59,45 @@ class RecomputeScope:
         self.is_reentrant = False
         self.discarded_tail_linears: set[int] = set()
         self.discard_tail_add = False
+        self._blocks_in_pass = 0
+        self._combines_in_pass = 0
+        self._last_combine: tuple[object, object] | None = None
+        self._combine_prefetch_launcher: Callable | None = None
+        self._prefetched_combine_bwd: tuple[object, Callable] | None = None
 
     @property
     def is_recompute(self) -> bool:
         return self._pass > 1
+
+    def note_block_entry(self) -> None:
+        self._blocks_in_pass += 1
+        if self._blocks_in_pass > 1:
+            self._combine_prefetch_launcher = None
+
+    def record_combine_for_prefetch(self, dispatcher: object, handle: object) -> None:
+        self._combines_in_pass += 1
+        if self._combines_in_pass == 1:
+            self._last_combine = (dispatcher, handle)
+        else:
+            self._last_combine = None
+            self._combine_prefetch_launcher = None
+
+    def arm_combine_backward_prefetch(self, launcher: Callable) -> bool:
+        if (
+            self._pass != 1
+            or not self.is_reentrant
+            or self._blocks_in_pass != 1
+            or self._combines_in_pass != 1
+            or self._last_combine is None
+        ):
+            return False
+        self._combine_prefetch_launcher = launcher
+        return True
+
+    def consume_prefetched_combine_bwd(self):
+        entry = self._prefetched_combine_bwd
+        self._prefetched_combine_bwd = None
+        return entry[0] if entry is not None else None
 
     def slot(self, owner: object, name: str) -> dict:
         key = (id(owner), name)
@@ -79,6 +119,10 @@ class RecomputeScope:
         if self._pass == 1:
             # Reentrant checkpoint runs pass 1 under torch.no_grad(); non-reentrant keeps grad enabled.
             self.is_reentrant = self.grad_enabled and not torch.is_grad_enabled()
+            self._last_combine = None
+            self._combine_prefetch_launcher = None
+        self._blocks_in_pass = 0
+        self._combines_in_pass = 0
         self._cursors.clear()
         self.discarded_tail_linears.clear()
         self.discard_tail_add = False
@@ -92,6 +136,12 @@ class RecomputeScope:
         # The last pass that reads the slots; the reentrant checkpoint keeps this scope until the loss is dropped, and
         # with it every layer's replay cache, DeepEP receive buffers included.
         if self.is_recompute:
+            entry = self._prefetched_combine_bwd
+            self._prefetched_combine_bwd = None
+            if entry is not None:
+                prefetched, drain_fn = entry
+                if drain_fn is not None:
+                    drain_fn(prefetched)
             self._slots.clear()
         return False
 
@@ -134,7 +184,24 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
             with scope:
                 return function(*call_args, **call_kwargs)
 
-        return inner(in_scope, *args, **kwargs)
+        out = inner(in_scope, *args, **kwargs)
+        launcher = scope._combine_prefetch_launcher
+        if launcher is not None and scope.is_reentrant and isinstance(out, torch.Tensor) and out.requires_grad:
+            fired = False
+
+            def _prefetch_hook(grad_output: torch.Tensor):
+                nonlocal fired
+                if fired:
+                    return None
+                fired = True
+                scope._combine_prefetch_launcher = None
+                prefetched, drain_fn, replacement = launcher(grad_output)
+                if prefetched is not None:
+                    scope._prefetched_combine_bwd = (prefetched, drain_fn)
+                return replacement
+
+            out.register_hook(_prefetch_hook)
+        return out
 
     scoped._ep_scoped = True
     return scoped

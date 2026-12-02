@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.expert_parallel.deepep.dispatcher import wait_combine_prefetch_stream
 from halo.distributed.expert_parallel.moe_layer.layer import wait_shared_overlap_stream
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
@@ -175,8 +176,9 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        # Ensure any side-stream shared-expert backward parameter gradients have landed before collectives read them.
+        # Ensure any side-stream shared-expert or prefetched combine-backward work has landed before collectives run.
         wait_shared_overlap_stream()
+        wait_combine_prefetch_stream()
         expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.

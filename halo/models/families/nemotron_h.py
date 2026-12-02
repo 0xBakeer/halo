@@ -16,6 +16,12 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
+from halo.distributed.expert_parallel.deepep.dispatcher import (
+    combine_prefetch_enabled,
+    combine_prefetch_min_tokens,
+    launch_combine_backward_prefetch,
+)
 from halo.env import env_flag, env_str
 from halo.kernels.dead_recompute import (
     add_or_skip_recompute,
@@ -828,6 +834,44 @@ def _block_tail_linears(mixer: nn.Module) -> tuple[nn.Module, ...]:
     return tuple(candidates)
 
 
+def _maybe_arm_combine_prefetch(scope, mixer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> None:
+    """Arm async Pass-2 ``combine_backward`` prefetch for an identity-tailed Elastic DeepEP MoE block."""
+    if not (
+        combine_prefetch_enabled()
+        and scope.is_reentrant
+        and not scope.is_recompute
+        and residual.is_cuda
+        and residual.shape == hidden_states.shape
+        and residual.dtype == hidden_states.dtype
+        and residual.ndim >= 2
+        and residual.shape[-1] > 0
+    ):
+        return
+    num_tokens = residual.numel() // residual.shape[-1]
+    if num_tokens < combine_prefetch_min_tokens():
+        return
+    if getattr(mixer, "ep_size", 1) <= 1 or getattr(mixer, "expert_tp_size", 1) != 1:
+        return
+    fc2 = getattr(mixer, "fc2_latent_proj", None)
+    if fc2 is not None and type(fc2) is not nn.Identity:
+        return
+    ep_cfg = getattr(mixer, "ep_config", None)
+    if ep_cfg is None or (ep_cfg.uses_backward_grad_hooks and not getattr(ep_cfg, "defer_dp_grad_hooks", False)):
+        return
+    dispatcher = getattr(mixer, "dispatcher", None)
+    if dispatcher is None or not isinstance(getattr(dispatcher, "backend", None), _ElasticBackend):
+        return
+    last = scope._last_combine
+    if last is None or last[0] is not dispatcher:
+        return
+    handle = last[1]
+    expected_shape = tuple(residual.shape)
+    expected_dtype = residual.dtype
+    scope.arm_combine_backward_prefetch(
+        lambda grad_out: launch_combine_backward_prefetch(dispatcher, handle, grad_out, expected_shape, expected_dtype)
+    )
+
+
 def _patch_nemotron_h_block() -> None:
     block_cls = nemotron_modeling.NemotronHBlock
     if getattr(block_cls.forward, _BLOCK_FORWARD_ATTR, False):
@@ -845,6 +889,8 @@ def _patch_nemotron_h_block() -> None:
         **kwargs,
     ):
         scope = active_recompute_scope()
+        if scope is not None:
+            scope.note_block_entry()
         if (
             cache is not None
             or kwargs.get("past_key_values") is not None
@@ -887,6 +933,8 @@ def _patch_nemotron_h_block() -> None:
                 )
             else:
                 hidden_states = self.mixer(hidden_states)
+                if scope is not None:
+                    _maybe_arm_combine_prefetch(scope, self.mixer, residual, hidden_states)
             return residual + hidden_states
 
         cached = getattr(self, "_halo_tail_linears_cache", None)
