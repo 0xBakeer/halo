@@ -112,7 +112,6 @@ _row_layout = TensorMemo(_resolve_row_layout)
 _seq_idx_i32 = TensorMemo(
     lambda t: t if (t.dtype == torch.int32 and t.is_contiguous()) else t.to(torch.int32).contiguous()
 )
-_MIXER_FAST_KWARGS = frozenset({"cache", "attention_mask", "seq_idx"})
 
 
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -371,7 +370,7 @@ class _CausalConv1dMamba2SSDNorm(torch.autograd.Function):
         d_inner = nheads * headdim
         gn = ngroups * dstate
         conv_dim = d_inner + 2 * gn
-        proj_c = projected_states if projected_states.stride(-1) == 1 else projected_states.contiguous()
+        proj_c = projected_states if projected_states.is_contiguous() else projected_states.contiguous()
         gate = proj_c[..., :d_inner]
         xbc_in = proj_c[..., d_inner : d_inner + conv_dim]
         dt = proj_c[..., d_inner + conv_dim :]
@@ -607,11 +606,12 @@ def _patch_mamba_mixer() -> None:
             and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
             and nemotron_modeling.mamba2_split_conv1d_scan_combined is _no_fused_scan
             and kwargs.get("cache") is None
+            and kwargs.get("cache_params") is None
             and kwargs.get("attention_mask") is None
-            and not (kwargs.keys() - _MIXER_FAST_KWARGS)
-            and not (
-                self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
-            )
+            and kwargs.get("initial_states") is None
+            and not kwargs.get("return_final_states", False)
+            and kwargs.get("final_states_out") is None
+            and not has_non_fsdp_hooks(self)
             and nemotron_modeling.causal_conv1d_fn is not None
         ):
             hidden_states = args[0]
@@ -629,12 +629,7 @@ def _patch_mamba_mixer() -> None:
                     and self.activation in ("silu", "swish", None)
                     and type(norm_mod) is nemotron_modeling.NemotronHRMSNormGated
                     and getattr(type(norm_mod).forward, _NORM_FORWARD_ATTR, False)
-                    and not (
-                        norm_mod._forward_hooks
-                        or norm_mod._forward_pre_hooks
-                        or norm_mod._backward_hooks
-                        or norm_mod._backward_pre_hooks
-                    )
+                    and not has_non_fsdp_hooks(norm_mod)
                 ):
                     dt_min, dt_max = float(self.time_step_limit[0]), float(self.time_step_limit[1])
                     dot_mode = resolve_mamba2_dot_mode(precision, projected_states.dtype)
@@ -776,9 +771,7 @@ def _patch_rms_norm_gated() -> None:
             and type(self.weight) is nn.Parameter
             and self.weight.is_cuda
             and self.weight.dtype in _SUPPORTED_KERNEL_DTYPES
-            and not (
-                self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
-            )
+            and not has_non_fsdp_hooks(self)
         ):
             return grouped_rms_norm_gated(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
         return original(self, hidden_states, gate)
@@ -810,9 +803,7 @@ def _patch_nemotron_h_mlp() -> None:
             and x.is_cuda
             and x.numel() > 0
             and x.dtype in _SUPPORTED_KERNEL_DTYPES
-            and not (
-                self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
-            )
+            and not has_non_fsdp_hooks(self)
             and _mlp_uses_relu2(self)
         ):
             return self.down_proj(fused_relu2(self.up_proj(x)))
@@ -830,9 +821,7 @@ def _block_tail_linears(mixer: nn.Module) -> tuple[nn.Module, ...]:
         if type(mod) is nn.Linear:
             candidates.append(mod)
     shared = getattr(mixer, "shared_experts", None)
-    if shared is not None and not (
-        shared._forward_hooks or shared._forward_pre_hooks or shared._backward_hooks or shared._backward_pre_hooks
-    ):
+    if shared is not None and not has_non_fsdp_hooks(shared):
         down = getattr(shared, "down_proj", None)
         if type(down) is nn.Linear:
             candidates.append(down)
@@ -861,10 +850,7 @@ def _patch_nemotron_h_block() -> None:
             or kwargs.get("past_key_values") is not None
             or use_cache
             or has_non_fsdp_hooks(self)
-            or self.mixer._forward_hooks
-            or self.mixer._forward_pre_hooks
-            or self.mixer._backward_hooks
-            or self.mixer._backward_pre_hooks
+            or has_non_fsdp_hooks(self.mixer)
         ):
             return original(
                 self,
@@ -910,12 +896,7 @@ def _patch_nemotron_h_block() -> None:
             shared_mod = getattr(self.mixer, "shared_experts", None)
             tail_linears = tuple(lin for lin in _block_tail_linears(self.mixer) if attach_tail_linear_skip(lin))
             self._halo_tail_linears_cache = (self.mixer, shared_mod, tail_linears)
-        if shared_mod is not None and (
-            shared_mod._forward_hooks
-            or shared_mod._forward_pre_hooks
-            or shared_mod._backward_hooks
-            or shared_mod._backward_pre_hooks
-        ):
+        if shared_mod is not None and has_non_fsdp_hooks(shared_mod):
             tail_linears = tuple(lin for lin in tail_linears if lin is not getattr(shared_mod, "down_proj", None))
         marked: list[int] = []
         for lin in tail_linears:

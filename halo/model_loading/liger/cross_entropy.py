@@ -285,6 +285,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
     objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
     backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    patch_fused_linear_cross_entropy_forward()
     patch_fused_linear_cross_entropy_backward()
 
     @takes_legacy_cache_names
@@ -412,6 +413,8 @@ def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], 
         raise FusedHeadLossUnavailable(
             f"{type(base).__name__}'s logit scale multiplies a biased head, so it cannot fold onto the hidden states"
         )
+    patch_fused_linear_cross_entropy_forward()
+    patch_fused_linear_cross_entropy_backward()
     return functools.partial(fused_head_ce_sum, head, transform)
 
 

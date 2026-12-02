@@ -21,7 +21,7 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.hardware import current_device
 from halo.kernels.dead_recompute import add_or_skip_recompute
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -39,6 +39,12 @@ _shared_overlap_events: dict[int, torch.cuda.Event] = {}
 def combine_shared_overlap_enabled() -> bool:
     """Read per call so A/B runs can toggle ``HALO_EP_COMBINE_SHARED_OVERLAP`` without reinstalling."""
     return env_flag("HALO_EP_COMBINE_SHARED_OVERLAP", True)
+
+
+def combine_shared_overlap_min_tokens() -> int:
+    """Minimum token count for side-stream shared-expert overlap (below this, stream-event sync costs more than the
+    tiny shared MLP GEMMs)."""
+    return env_non_negative_int("HALO_EP_COMBINE_SHARED_MIN_TOKENS", 2048)
 
 
 def _get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
@@ -336,10 +342,13 @@ class EPMoELayerBase(
         return out
 
     def _can_use_combine_shared_overlap(self, tensor: torch.Tensor) -> bool:
-        """True when side-stream shared-expert overlap is safe for this layer and pass."""
+        """True when side-stream shared-expert overlap is safe and worthwhile for this layer and pass."""
         if not (
             combine_shared_overlap_enabled() and tensor.is_cuda and self.ep_size > 1 and not _SHARED_OVERLAP_ENABLED
         ):
+            return False
+        num_tokens = tensor.numel() // tensor.shape[-1] if tensor.ndim >= 2 and tensor.shape[-1] > 0 else 0
+        if num_tokens < combine_shared_overlap_min_tokens():
             return False
         # Non-deferred backward grad hooks fire NCCL all-reduces on the producing stream; keep shared_experts on
         # current stream so those collectives never interleave concurrently with DeepEP on a separate stream.

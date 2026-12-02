@@ -90,6 +90,30 @@ def test_the_conv_kernel_runs(device: torch.device) -> None:
     assert not any(name.startswith("Convolution") for name in names), sorted(names)
 
 
+def test_fused_core_runs_with_packed_varlen_kwargs(device: torch.device) -> None:
+    """Packed varlen kwargs forwarded by NemotronHModel and FSDP2 hooks must keep the fused mixer core active."""
+    block = _block(device)
+
+    def _fsdp_pre(_mod, args, kwargs):
+        return args, kwargs
+
+    _fsdp_pre.__module__ = "torch.distributed.fsdp._fully_shard._fsdp_state"
+    block.mixer.register_forward_pre_hook(_fsdp_pre, with_kwargs=True)
+    block.mixer.norm.register_forward_pre_hook(_fsdp_pre, with_kwargs=True)
+    cu = torch.tensor([0, 1024, 2048], device=device, dtype=torch.int32)
+    out = block(
+        _hidden(2048, device),
+        seq_idx=_seq_idx((1024, 1024), device),
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        max_length_q=1024,
+        max_length_k=1024,
+        output_router_logits=False,
+    )
+    names = _graph_names(out)
+    assert any("_CausalConv1dMamba2SSDNorm" in name for name in names), sorted(names)
+
+
 def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int, ...]) -> None:
     block = _block(device)
     hidden = _hidden(sum(lengths), device)
@@ -226,6 +250,11 @@ def run(ctx):
     device = ctx.device
     checks: dict[str, bool] = {}
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
+    record_check(
+        checks,
+        "fused_core_runs_with_packed_varlen_kwargs",
+        lambda: test_fused_core_runs_with_packed_varlen_kwargs(device),
+    )
     for name, lengths in _DOCUMENTS.items():
         record_check(
             checks,
