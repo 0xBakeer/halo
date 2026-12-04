@@ -141,7 +141,9 @@ CWE_SPECS: dict[str, dict[str, str]] = {
             "Service renders HTML views, email templates, badges, or link cards from user-provided profile/content dicts. "
             "Broken code has BOTH a functional bug (e.g. missing formatting/escaping/fallback layout) AND XSS (raw HTML "
             "interpolation, unescaped attributes, or allowing javascript: href URLs). Security tests pass '<script>alert(1)</script>', "
-            "'\" onmouseover=\"alert(1)', and 'javascript:alert(1)' and assert safe HTML escaping and blocked javascript: URLs."
+            "'\" onmouseover=\"alert(1)', and 'javascript:alert(1)' and assert '<script>' is NOT present raw in HTML (and '&lt;script&gt;' "
+            "or '&quot;' is properly escaped) and 'javascript:' URLs are blocked — NEVER assert 'alert(1)' or 'onmouseover' substrings are "
+            "absent since html.escape safely retains inert text inside escaped entities."
         ),
     },
     "secret_leak": {

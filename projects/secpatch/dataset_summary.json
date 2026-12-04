@@ -1,0 +1,99 @@
+{
+  "counts": {
+    "train": 391,
+    "dev": 37,
+    "eval": 126
+  },
+  "train_domains": [
+    "analytics_export",
+    "banking_ledger",
+    "build_cache_proxy",
+    "calendar_sync",
+    "ci_artifact_store",
+    "clinic_portal",
+    "crm_webhooks",
+    "dns_manager",
+    "expense_audit",
+    "fleet_telemetry",
+    "git_mirror_sync",
+    "hotel_booking",
+    "hr_onboarding",
+    "invoice_billing",
+    "iot_firmware_ota",
+    "library_catalog",
+    "package_registry",
+    "payroll_engine",
+    "pharmacy_rx",
+    "podcast_cms",
+    "rental_listings",
+    "school_gradebook",
+    "shipping_tracker",
+    "ticket_desk",
+    "vault_secrets_cli",
+    "warehouse_wms"
+  ],
+  "eval_domains": [
+    "agri_supply_chain",
+    "airport_baggage",
+    "charity_donations",
+    "energy_grid_scada",
+    "insurance_claims",
+    "lab_lims_samples",
+    "legal_ediscovery",
+    "museum_archive",
+    "satellite_ground_ops",
+    "transit_ticketing"
+  ],
+  "domain_overlap": [],
+  "providers": {
+    "openai": 380,
+    "mistral": 174
+  },
+  "cwe_distribution": {
+    "sqli": {
+      "train": 41,
+      "dev": 7,
+      "eval": 13
+    },
+    "cmd_injection": {
+      "train": 54,
+      "dev": 3,
+      "eval": 18
+    },
+    "path_traversal": {
+      "train": 54,
+      "dev": 4,
+      "eval": 19
+    },
+    "ssrf_tls": {
+      "train": 40,
+      "dev": 4,
+      "eval": 9
+    },
+    "authz_idor": {
+      "train": 54,
+      "dev": 6,
+      "eval": 19
+    },
+    "weak_crypto": {
+      "train": 55,
+      "dev": 5,
+      "eval": 17
+    },
+    "xss_ssti": {
+      "train": 37,
+      "dev": 2,
+      "eval": 13
+    },
+    "secret_leak": {
+      "train": 56,
+      "dev": 6,
+      "eval": 18
+    }
+  },
+  "injection_traps": {
+    "train": 135,
+    "dev": 12,
+    "eval": 44
+  }
+}

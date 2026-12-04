@@ -24,6 +24,10 @@ export VLLM_REASONING_PARSER="${VLLM_REASONING_PARSER:-openai_gptoss}"
 export VLLM_CHAT_TEMPLATE="${VLLM_CHAT_TEMPLATE:-/jinja-templates/gpt-oss/gpt-oss-harmony.jinja}"
 export HALO_SCRATCH="${HALO_SCRATCH:-/tmp/halo-scratch}"
 export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
+export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-PHB}"
+if [ -z "${HF_TOKEN:-}" ] && [ -f "$HF_HOME/token" ]; then
+  export HF_TOKEN="$(cat "$HF_HOME/token")"
+fi
 
 mkdir -p "$HALO_SCRATCH" "$HF_HOME"
 
@@ -41,6 +45,7 @@ run_in_trainer() {
     -e NCCL_DEBUG=WARN \
     -e NCCL_IB_DISABLE=1 \
     -e NCCL_NET=Socket \
+    -e NCCL_P2P_LEVEL="$NCCL_P2P_LEVEL" \
     -e NCCL_SOCKET_IFNAME=^docker,veth \
     "$TRAIN_IMAGE" \
     bash -lc "$*"
