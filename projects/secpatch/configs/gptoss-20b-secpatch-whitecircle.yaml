@@ -64,9 +64,9 @@ rollout_temperature: 1.0
 rollout_top_p: 1.0
 rollout_stop_tokens: ["<|call|>"]
 rollout_max_tokens: 2048
-rollout_max_episode_tokens: 6144
+rollout_max_episode_tokens: 5120
 rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
-max_train_row_tokens: 8192
+max_train_row_tokens: 6144
 
 enable_prefetch: true
 
@@ -81,7 +81,7 @@ context_fields:
   - public_tests
   - security_tests
 
-num_generations: 6
+num_generations: 4
 use_chunked_grpo_logprobs: true
 loss_type: dapo
 beta: 0.03
@@ -99,11 +99,11 @@ top_entropy_quantile: 1.0
 mask_truncated_completions: false
 
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 24
-max_steps: 160
+gradient_accumulation_steps: 16
+max_steps: 120
 learning_rate: 5.0e-06
 lr_scheduler_type: cosine
-warmup_steps: 10
+warmup_steps: 8
 seed: 42
 data_seed: 42
 
@@ -114,7 +114,7 @@ fp32_grad_reduce: true
 
 output_dir: checkpoints/secpatch-whitecircle
 save_steps: 40
-save_total_limit: 4
+save_total_limit: 3
 eval_strategy: "no"
 logging_steps: 1
 logging_first_step: true
