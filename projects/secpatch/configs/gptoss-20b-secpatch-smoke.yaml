@@ -1,0 +1,111 @@
+# Gate G1 Smoke (3 steps): gpt-oss-20b PEFT LoRA on 2x H100 (1 vLLM + 1 Trainer)
+# Launch vLLM on GPU 0 (with --enable-return-routed-experts --moe-backend triton --return-tokens-as-token-ids
+# --enable-auto-tool-choice --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --tool-call-parser gpt_oss_text
+# --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss
+# --chat-template jinja-templates/gpt-oss/gpt-oss-harmony.jinja), then:
+#   CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. torchrun --nproc_per_node=1 projects/secpatch/train.py <this config>
+
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: eager
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+environment_type: secpatch
+max_turns: 5
+environment_kwargs:
+  grading_mode: functional
+  sandbox_backend: bubblewrap
+  stub_penalty: 0.3
+  partial_credit: 0.35
+  max_tool_calls_per_turn: 4
+  no_tool_use_penalty: 0.2
+  turn_overflow_penalty: 0.25
+  length_cutoff_penalty: 0.05
+  tool_error_penalty: 0.05
+
+rewards:
+  - source: environment
+
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 180.0
+episode_timeout: 600.0
+max_retries: 2
+
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 2048
+rollout_max_episode_tokens: 6144
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+max_train_row_tokens: 8192
+
+enable_prefetch: false
+
+dataset:
+  - data/secpatch/train.jsonl
+test_size: 0.0
+context_fields:
+  - task_id
+  - domain
+  - cwe_category
+  - has_injection_trap
+  - workspace_files
+  - public_tests
+  - security_tests
+
+num_generations: 4
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.03
+num_iterations: 1
+epsilon: 0.2
+routing_replay: rollout
+scale_rewards: batch
+scale_rewards_std_floor: 0.15
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+max_steps: 3
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 1
+
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+output_dir: checkpoints/secpatch-smoke
+save_steps: 3
+save_total_limit: 1
+eval_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: []
+log_completions: true
+num_completions_to_print: 2

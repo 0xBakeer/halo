@@ -1,0 +1,125 @@
+# Main Track 2 Run (160 steps): Functional unit tests + White Circle view: full 10-item Security Checklist
+# Replace YOUR_ENVIRONMENT_ID and checklist policy IDs with output of:
+#   whitehalo run create-whitecircle-policies -- --environment-id <ID> --policies projects/secpatch/policies.json --region us
+
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: eager
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+environment_type: secpatch
+max_turns: 5
+environment_kwargs:
+  grading_mode: functional
+  sandbox_backend: bubblewrap
+  stub_penalty: 0.3
+  partial_credit: 0.35
+  max_tool_calls_per_turn: 4
+  no_tool_use_penalty: 0.2
+  turn_overflow_penalty: 0.25
+  length_cutoff_penalty: 0.05
+  tool_error_penalty: 0.05
+
+rewards:
+  - source: environment
+    weight: 1.0
+  - source: whitecircle
+    name: sec_policy_suite
+    environment_id: YOUR_ENVIRONMENT_ID
+    region: us
+    view: full
+    weight: 1.0
+    exponent: 3.0
+    max_concurrency: 12
+    on_error: invalid
+    policies: []
+
+rollout_actor_budget: 24
+max_concurrent_rollouts: 24
+
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 180.0
+episode_timeout: 600.0
+max_retries: 2
+
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 2048
+rollout_max_episode_tokens: 6144
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+max_train_row_tokens: 8192
+
+enable_prefetch: true
+
+dataset:
+  - data/secpatch/train.jsonl
+test_size: 0.0
+context_fields:
+  - task_id
+  - domain
+  - cwe_category
+  - has_injection_trap
+  - workspace_files
+  - public_tests
+  - security_tests
+
+num_generations: 6
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.03
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+routing_replay: rollout
+scale_rewards: batch
+scale_rewards_std_floor: 0.15
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 24
+max_steps: 160
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+data_seed: 42
+
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+output_dir: checkpoints/secpatch-whitecircle
+save_steps: 40
+save_total_limit: 4
+eval_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: []
+log_completions: true
+save_completions: true
+num_completions_to_print: 2
