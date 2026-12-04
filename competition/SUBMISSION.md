@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-In Halo 1.3.0, Nemotron 3.5 Lightning EP=8 SFT spends most of each step in eager FP32 Mamba-2 `torch.einsum` chunk scans, unfused gated RMSNorm, fragmented per-block FSDP2 collectives, MoE routing and recompute overhead, synchronous DeepEP communication, chunk-fragmented Liger cross-entropy, and per-tensor optimizer launches. This change optimizes the training step across four areas while preserving BF16 semantics, gradient checkpointing with `use_reentrant: true`, and an untouched benchmark kit:
+In Halo 1.3.0, Nemotron 3.5 Lightning EP=8 SFT spends most of each step in eager FP32 Mamba-2 `torch.einsum` chunk scans and unfused gated RMSNorm. Additional time goes to fragmented FSDP2 collectives, MoE routing and recompute overhead, synchronous DeepEP communication, chunk-fragmented Liger cross-entropy, and per-tensor optimizer launches. This submission optimizes those bottlenecks across four areas while preserving BF16 semantics, reentrant gradient checkpointing, and an untouched benchmark kit:
 
 1. Triton Mamba-2 SSD and fused mixer core in `halo/kernels/mamba2_ssd.py`, `halo/kernels/rms_norm_gated.py`, and `halo/models/families/nemotron_h.py`: replaces eager FP32 einsum scans with Tensor Core Triton forward and backward kernels using FP64 cumulative decay, fused `ddA`, group-shared `C @ B^T` reuse outside `save_for_backward`, and in-kernel `seq_idx` isolation. Adds a single-pass fused grouped gated RMSNorm backward and a fused `_CausalConv1dMamba2SSDNorm` mixer core active on packed varlen batches.
 2. MoE kernels and dead-tail recompute elision in `halo/kernels/fused_relu2.py`, `halo/kernels/fused_router_linear.py`, `halo/kernels/moe_permute.py`, `halo/kernels/moe_route_sort.py`, `halo/kernels/dead_recompute.py`, and `halo/models/gradient_checkpointing.py`: adds Triton fused `relu2` and BF16-to-FP32 router linear kernels, replays MoE sort and router work across checkpoint Pass-2, elides zero-padding on padded hidden dimensions, and skips dead Pass-2 recompute tails on `Linear`, `Add`, and `MoEWeightedUnpermute` guarded by `has_non_fsdp_hooks`.
@@ -48,7 +48,7 @@ python scripts/benchmarks/reference/compare.py report <root>/results/nemotron-3.
 
 ## Limits
 
-Benchmarked on `8x NVIDIA H200`, Hopper SM 9.0; Blackwell and H100 timings were not directly measured. The fused Conv1d, SSD, and Norm mixer core requires `total_proj % 16 == 0` with `cache=None` and `attention_mask=None`, falling back to the standalone Triton SSD path otherwise. Async DeepEP combine overlap and `combine_backward` prefetch activate at 2,048 or more tokens to avoid side-stream sync overhead at small batches like `1024x1` and `2048x1`, which remain partially bound by Python and autograd dispatch overhead.
+Benchmarked on `8x NVIDIA H200`, Hopper SM 9.0; Blackwell and H100 timings were not directly measured. The fused Conv1d, SSD, and Norm mixer core requires `total_proj % 16 == 0` with `cache=None` and `attention_mask=None`, and otherwise uses the standalone Triton SSD path. Async DeepEP combine overlap and `combine_backward` prefetch activate at 2,048 or more tokens to avoid side-stream sync overhead at small batches. Tiny batch-1 points such as `1024x1` and `2048x1` remain partly bound by Python and autograd dispatch overhead.
 
 ## Acknowledgment
 
