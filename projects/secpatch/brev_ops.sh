@@ -32,7 +32,7 @@ fi
 mkdir -p "$HALO_SCRATCH" "$HF_HOME"
 
 run_in_trainer() {
-  docker run --rm --gpus all --network host --ipc host \
+  docker run --rm --privileged --gpus all --network host --ipc host \
     -v "$REPO_ROOT:/workspace" \
     -v "$HF_HOME:/root/.cache/huggingface" \
     -v "$HALO_SCRATCH:$HALO_SCRATCH" \

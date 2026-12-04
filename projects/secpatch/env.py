@@ -182,6 +182,7 @@ class SecPatchEnvironment(NativeToolUseEnvironment):
         super().__init__(
             tool_registry=registry,
             system_prompt=system_prompt or _SECPATCH_SYSTEM_PROMPT,
+            tool_success_reward=kwargs.pop("tool_success_reward", 0.0),
             **kwargs,
         )
 
