@@ -109,7 +109,7 @@ def _eval_one_row(
         turns = 0
         while not done and turns < max_turns:
             turns += 1
-            traj = env.get_trajectory(eid)
+            traj = env.get_trajectories([eid])[0]
             resp = _chat_completion(
                 base_url=base_url,
                 model=model,
@@ -133,7 +133,7 @@ def _eval_one_row(
                 step_ctx["thinking"] = reasoning
             step = env.step([eid], [content], [step_ctx])[0]
             done = step.done
-        traj = env.get_trajectory(eid)
+        traj = env.get_trajectories([eid])[0]
         metrics = env.rollout_metrics(traj)
         return {
             "task_id": row["task_id"],

@@ -48,7 +48,7 @@ run_in_trainer() {
     -e NCCL_P2P_LEVEL="$NCCL_P2P_LEVEL" \
     -e NCCL_SOCKET_IFNAME=^docker,veth \
     "$TRAIN_IMAGE" \
-    bash -lc "$*"
+    bash -lc "mkdir -p /run/fullproc && mount -t proc proc /run/fullproc 2>/dev/null || true; $*"
 }
 
 cmd="${1:-help}"
