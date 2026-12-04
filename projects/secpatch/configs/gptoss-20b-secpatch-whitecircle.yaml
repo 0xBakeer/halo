@@ -24,7 +24,7 @@ lora_target_modules:
 merge_expert_lora_on_save: true
 
 environment_type: secpatch
-max_turns: 8
+max_turns: 10
 environment_kwargs:
   grading_mode: functional
   sandbox_backend: bubblewrap
@@ -72,7 +72,6 @@ enable_prefetch: true
 
 dataset:
   - data/secpatch/train.jsonl
-test_size: 0.0
 context_fields:
   - task_id
   - domain

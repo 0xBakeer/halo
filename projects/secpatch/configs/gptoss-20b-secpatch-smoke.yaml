@@ -64,7 +64,6 @@ enable_prefetch: false
 
 dataset:
   - data/secpatch/train.jsonl
-test_size: 0.0
 context_fields:
   - task_id
   - domain
