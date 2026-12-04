@@ -23,7 +23,7 @@ lora_target_modules:
 merge_expert_lora_on_save: true
 
 environment_type: secpatch
-max_turns: 5
+max_turns: 8
 environment_kwargs:
   grading_mode: functional
   sandbox_backend: bubblewrap

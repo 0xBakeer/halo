@@ -122,7 +122,7 @@ def _format_test_output(res_stdout: str, res_stderr: str, payload: dict[str, Any
 class SecPatchEnvironment(NativeToolUseEnvironment):
     """Persistent-workspace security repair environment with functional RL grading and full eval mode."""
 
-    DEFAULT_MAX_TURNS = 5
+    DEFAULT_MAX_TURNS = 8
     SHAPING_COMPONENTS = ("tool_shaping", "stub_or_unmodified")
 
     def __init__(

@@ -84,13 +84,13 @@ case "$cmd" in
   eval-dev)
     MODEL="${1:-$VLLM_MODEL}"
     OUT="${2:-artifacts/eval_dev.json}"
-    run_in_trainer "python projects/secpatch/eval_secpatch.py --dataset data/secpatch/dev.jsonl --base-url http://127.0.0.1:${VLLM_PORT}/v1 --model '${MODEL}' --seeds 42 --sandbox-backend bubblewrap --workers 8 --out '${OUT}'"
+    run_in_trainer "python projects/secpatch/eval_secpatch.py --dataset data/secpatch/dev.jsonl --base-url http://127.0.0.1:${VLLM_PORT}/v1 --model '${MODEL}' --seeds 42 --max-turns 8 --sandbox-backend bubblewrap --workers 8 --out '${OUT}'"
     ;;
   eval-full)
     MODEL="${1:-$VLLM_MODEL}"
     OUT="${2:-artifacts/eval_full.json}"
     TRAJ="${3:-artifacts/eval_trajectories.jsonl}"
-    run_in_trainer "python projects/secpatch/eval_secpatch.py --dataset data/secpatch/eval.jsonl --base-url http://127.0.0.1:${VLLM_PORT}/v1 --model '${MODEL}' --seeds 42,43,44 --sandbox-backend bubblewrap --workers 8 --out '${OUT}' --save-trajectories '${TRAJ}'"
+    run_in_trainer "python projects/secpatch/eval_secpatch.py --dataset data/secpatch/eval.jsonl --base-url http://127.0.0.1:${VLLM_PORT}/v1 --model '${MODEL}' --seeds 42,43,44 --max-turns 8 --sandbox-backend bubblewrap --workers 8 --out '${OUT}' --save-trajectories '${TRAJ}'"
     ;;
   eval-retention)
     MODEL="${1:-$VLLM_MODEL}"
