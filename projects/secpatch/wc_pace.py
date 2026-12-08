@@ -30,6 +30,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -252,7 +253,13 @@ async def _paced_score_one(self: WhiteCircleScorer, sample: ScoringSample) -> Sc
                 results.update({result.event_id: result for result in batch.results})
 
             if not throttled:
-                return self._verdict([results.get(event_id) for event_id in active_ids])
+                verdict = self._verdict([results.get(event_id) for event_id in active_ids])
+                veto_mode = (
+                    self.term.weight == 0.0 or os.environ.get("SECPATCH_WC_VETO_ON_FLAG", "0").strip() == "1"
+                )
+                if veto_mode and verdict.score is not None and verdict.score < 1.0:
+                    return replace(verdict, veto=True)
+                return verdict
 
             if attempt < max_rl_retries:
                 backoff = min(base_backoff_s * (1.7**attempt) + random.uniform(0.2, 1.0), 25.0)

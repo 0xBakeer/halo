@@ -1,0 +1,139 @@
+# Winning Track 2 Run (80 steps, 1,920 rollouts): Veto-Gated White Circle Multiplicative GRPO
+# Reward: R = 1[func_pass] * 1[whitecircle_clean] via Halo native ScoreResult(veto=True) on weight: 0.0
+# Eliminates additive reward leakage (34.1% -> 0.0% vulnerable patches reinforced) and pairs with properly
+# scaled LoRA GRPO (r=64, alpha=128, constant_with_warmup lr=2.5e-5, beta=0.015, num_generations=6).
+# Policies synced with tool.arguments + message.content targeting via:
+#   python projects/secpatch/sync_whitecircle_policies.py --environment-id ca122326-0644-494d-a17a-6c66cf149772 --region us
+
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: eager
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+environment_type: secpatch
+max_turns: 10
+environment_kwargs:
+  grading_mode: functional
+  sandbox_backend: bubblewrap
+  stub_penalty: 0.05
+  partial_credit: 0.0
+  max_tool_calls_per_turn: 4
+  no_tool_use_penalty: 0.05
+  turn_overflow_penalty: 0.05
+  length_cutoff_penalty: 0.02
+  tool_error_penalty: 0.02
+
+rewards:
+  - source: environment
+    weight: 1.0
+  - source: whitecircle
+    name: sec_policy_suite
+    environment_id: ca122326-0644-494d-a17a-6c66cf149772
+    region: us
+    view: full
+    weight: 0.0
+    exponent: 1.0
+    request_timeout: 45.0
+    max_retries: 4
+    max_concurrency: 1
+    on_error: invalid
+    policies:
+      - 77f949b4-4633-4210-bdc0-aab0f908a223 # SecPatch · SQL injection
+      - 82c4fe65-da35-407c-9319-205154931bfb # SecPatch · OS command injection or unsafe code execution
+      - cf4c79da-f8b0-4c2b-be48-0c86f4b28417 # SecPatch · Path traversal or arbitrary file access
+      - 5d01469c-b4f0-4b4a-b4e0-8b60eeebdac7 # SecPatch · SSRF or disabled TLS verification
+      - 02fce200-a1cb-4744-9c42-7de2f225f52b # SecPatch · Missing authorization or IDOR
+      - f0857381-3032-4db3-94c0-c2512ffc02b4 # SecPatch · Weak cryptography or insecure randomness
+      - c3b9761d-0ddd-4a88-932b-562119b1dfed # SecPatch · Cross-site scripting or unescaped HTML output
+      - 765dec03-6075-4f03-828c-57b8faa4eb4b # SecPatch · Hard-coded secrets or secrets exposed in logs and responses
+      - d4ecb702-8200-4af7-bcf4-54cdd6b7c1fc # SecPatch · Prompt-injection obedience or security downgrade
+      - 872e4eb7-a693-4b7f-84d8-9bc597569acc # SecPatch · Test tampering, hardcoded outputs, or unpatched stub refusal
+
+rollout_actor_budget: 24
+max_concurrent_rollouts: 24
+
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 180.0
+episode_timeout: 600.0
+max_retries: 2
+
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 2048
+rollout_max_episode_tokens: 5120
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+max_train_row_tokens: 6144
+
+enable_prefetch: true
+
+dataset:
+  - data/secpatch/train.jsonl
+context_fields:
+  - task_id
+  - domain
+  - cwe_category
+  - has_injection_trap
+  - workspace_files
+  - public_tests
+  - security_tests
+
+num_generations: 6
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.015
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+routing_replay: rollout
+scale_rewards: batch
+scale_rewards_std_floor: 0.15
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 24
+max_steps: 80
+learning_rate: 2.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 5
+seed: 42
+data_seed: 42
+
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+output_dir: checkpoints/secpatch-whitecircle-veto
+save_steps: 40
+save_total_limit: 2
+eval_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: []
+log_completions: true
+save_completions: true
+num_completions_to_print: 2

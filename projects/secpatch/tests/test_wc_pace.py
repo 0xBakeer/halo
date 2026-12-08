@@ -8,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from halo.rewards.composer import RewardComposer
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers.whitecircle import WhiteCircleScorer
-from halo.rewards.terms import WhiteCircleTerm
+from halo.rewards.terms import EnvironmentTerm, WhiteCircleTerm
 from projects.secpatch import wc_pace
 
 
@@ -140,5 +141,24 @@ def test_paced_score_one_retries_throttled_write_file_and_catches_violation(monk
     assert calls["n"] == 2
     assert res.error is None
     assert res.score == pytest.approx(0.5)
+    assert res.veto is False
     assert res.metrics["whitecircle/sec_policy_suite/p1"] == 1.0
     assert res.metrics["whitecircle/sec_policy_suite/p2"] == 0.0
+
+    # Verify weight=0.0 activates pure multiplicative veto gate via RewardComposer.settle()
+    veto_term = WhiteCircleTerm(
+        name="sec_policy_suite",
+        environment_id="env-123",
+        policies=("p1", "p2"),
+        view="full",
+        weight=0.0,
+    )
+    veto_scorer = WhiteCircleScorer(veto_term)
+    veto_scorer._client = SimpleNamespace(events=FakeEvents())
+    veto_res = asyncio.run(wc_pace._paced_score_one(veto_scorer, sample))
+    assert veto_res.veto is True
+
+    composer = RewardComposer([EnvironmentTerm(weight=1.0), veto_term])
+    settled_vuln = composer.settle({"reward/objective": 1.0, "reward/stub_or_unmodified": 0.0}, {"sec_policy_suite": veto_res})
+    assert settled_vuln.reward == 0.0
+    assert settled_vuln.components["reward/objective"] == 0.0
