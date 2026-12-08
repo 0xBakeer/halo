@@ -79,7 +79,7 @@ case "$cmd" in
     docker compose -f docker-compose.vllm.yml logs --tail=80 vllm-server
     ;;
   test)
-    run_in_trainer "pytest projects/secpatch/tests/test_secpatch_env.py -v"
+    run_in_trainer "pytest projects/secpatch/tests/ -v"
     ;;
   eval-dev)
     MODEL="${1:-$VLLM_MODEL}"
@@ -101,7 +101,7 @@ case "$cmd" in
     ENV_ID="${1:?Pass White Circle environment_id}"
     REGION="${2:-us}"
     EXTRA="${3:-}"
-    run_in_trainer "python scripts/before_training/create_whitecircle_policies.py --environment-id '${ENV_ID}' --policies projects/secpatch/policies.json --region '${REGION}' ${EXTRA}"
+    run_in_trainer "python projects/secpatch/sync_whitecircle_policies.py --environment-id '${ENV_ID}' --policies projects/secpatch/policies.json --region '${REGION}' ${EXTRA}"
     ;;
   train)
     CFG="${1:?Pass config yaml path}"

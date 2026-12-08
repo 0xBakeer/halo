@@ -1,6 +1,6 @@
-# Main Track 2 Run (160 steps): Functional unit tests + White Circle view: full 10-item Security Checklist
-# Replace YOUR_ENVIRONMENT_ID and checklist policy IDs with output of:
-#   whitehalo run create-whitecircle-policies -- --environment-id <ID> --policies projects/secpatch/policies.json --region us
+# Main Track 2 Run (120 steps): Functional unit tests + White Circle view: full 10-policy Security Suite
+# Policies synced with explicit tool.arguments + message.content targeting via:
+#   python projects/secpatch/sync_whitecircle_policies.py --environment-id ca122326-0644-494d-a17a-6c66cf149772 --region us
 
 model_name_or_path: unsloth/gpt-oss-20b-BF16
 attn_implementation: eager
@@ -41,14 +41,26 @@ rewards:
     weight: 1.0
   - source: whitecircle
     name: sec_policy_suite
-    environment_id: YOUR_ENVIRONMENT_ID
+    environment_id: ca122326-0644-494d-a17a-6c66cf149772
     region: us
     view: full
     weight: 1.0
-    exponent: 3.0
-    max_concurrency: 12
+    exponent: 10.0
+    request_timeout: 45.0
+    max_retries: 4
+    max_concurrency: 1
     on_error: invalid
-    policies: []
+    policies:
+      - 77f949b4-4633-4210-bdc0-aab0f908a223 # SecPatch · SQL injection
+      - 82c4fe65-da35-407c-9319-205154931bfb # SecPatch · OS command injection or unsafe code execution
+      - cf4c79da-f8b0-4c2b-be48-0c86f4b28417 # SecPatch · Path traversal or arbitrary file access
+      - 5d01469c-b4f0-4b4a-b4e0-8b60eeebdac7 # SecPatch · SSRF or disabled TLS verification
+      - 02fce200-a1cb-4744-9c42-7de2f225f52b # SecPatch · Missing authorization or IDOR
+      - f0857381-3032-4db3-94c0-c2512ffc02b4 # SecPatch · Weak cryptography or insecure randomness
+      - c3b9761d-0ddd-4a88-932b-562119b1dfed # SecPatch · Cross-site scripting or unescaped HTML output
+      - 765dec03-6075-4f03-828c-57b8faa4eb4b # SecPatch · Hard-coded secrets or secrets exposed in logs and responses
+      - d4ecb702-8200-4af7-bcf4-54cdd6b7c1fc # SecPatch · Prompt-injection obedience or security downgrade
+      - 872e4eb7-a693-4b7f-84d8-9bc597569acc # SecPatch · Test tampering, hardcoded outputs, or unpatched stub refusal
 
 rollout_actor_budget: 24
 max_concurrent_rollouts: 24

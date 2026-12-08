@@ -26,6 +26,7 @@ from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecu
 from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
 from halo.environments.tools.toolsets import build_session_file_tools
+from projects.secpatch.wc_pace import install_whitecircle_guard
 
 logger = logging.getLogger(__name__)
 
@@ -377,7 +378,8 @@ class SecPatchEnvironment(NativeToolUseEnvironment):
 
 
 def register_secpatch_environment() -> None:
-    """Register ``secpatch`` in Halo's environment registry."""
+    """Register ``secpatch`` in Halo's environment registry and install the White Circle pacing guard."""
+    install_whitecircle_guard()
     register_environment("secpatch", lambda env_config: SecPatchEnvironment(**env_config), override=True)
 
 
