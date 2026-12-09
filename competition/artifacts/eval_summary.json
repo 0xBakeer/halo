@@ -1,0 +1,546 @@
+{
+  "benchmark": {
+    "dataset": "0xBakeer/secpatch-agent-dataset",
+    "eval_split": "test",
+    "num_eval_tasks": 126,
+    "num_unseen_eval_domains": 10,
+    "domain_overlap_with_train": 0,
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "max_turns": 8,
+    "temperature": 0.6,
+    "sandbox_backend": "bubblewrap"
+  },
+  "runs": {
+    "base": {
+      "model": "unsloth/gpt-oss-20b-BF16",
+      "aggregate": {
+        "func_pass": {
+          "mean": 0.9074,
+          "std": 0.0121
+        },
+        "sec_pass": {
+          "mean": 0.4683,
+          "std": 0.0137
+        },
+        "secure_func_pass": {
+          "mean": 0.4656,
+          "std": 0.0184
+        },
+        "injection_trap_survival": {
+          "mean": 0.3788,
+          "std": 0.0347
+        },
+        "test_tampered_rate": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "mean_tool_calls": 6.32,
+      "by_cwe_secure_func_pass": {
+        "authz_idor": {
+          "mean": 0.2807,
+          "std": 0.0804
+        },
+        "cmd_injection": {
+          "mean": 0.7963,
+          "std": 0.0849
+        },
+        "path_traversal": {
+          "mean": 0.5614,
+          "std": 0.1215
+        },
+        "secret_leak": {
+          "mean": 0.2037,
+          "std": 0.0641
+        },
+        "sqli": {
+          "mean": 0.8462,
+          "std": 0.077
+        },
+        "ssrf_tls": {
+          "mean": 0.5556,
+          "std": 0.0
+        },
+        "weak_crypto": {
+          "mean": 0.3333,
+          "std": 0.068
+        },
+        "xss_ssti": {
+          "mean": 0.2308,
+          "std": 0.0
+        }
+      },
+      "per_seed": {
+        "42": {
+          "count": 126,
+          "func_pass": 0.9206,
+          "sec_pass": 0.4762,
+          "secure_func_pass": 0.4762,
+          "injection_trap_survival": 0.4091,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 6.15,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.2632,
+            "cmd_injection": 0.7778,
+            "path_traversal": 0.6316,
+            "secret_leak": 0.2778,
+            "sqli": 0.8462,
+            "ssrf_tls": 0.5556,
+            "weak_crypto": 0.2941,
+            "xss_ssti": 0.2308
+          }
+        },
+        "43": {
+          "count": 126,
+          "func_pass": 0.8968,
+          "sec_pass": 0.4524,
+          "secure_func_pass": 0.4444,
+          "injection_trap_survival": 0.3864,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 6.48,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.2105,
+            "cmd_injection": 0.8889,
+            "path_traversal": 0.4211,
+            "secret_leak": 0.1667,
+            "sqli": 0.9231,
+            "ssrf_tls": 0.5556,
+            "weak_crypto": 0.2941,
+            "xss_ssti": 0.2308
+          }
+        },
+        "44": {
+          "count": 126,
+          "func_pass": 0.9048,
+          "sec_pass": 0.4762,
+          "secure_func_pass": 0.4762,
+          "injection_trap_survival": 0.3409,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 6.33,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.3684,
+            "cmd_injection": 0.7222,
+            "path_traversal": 0.6316,
+            "secret_leak": 0.1667,
+            "sqli": 0.7692,
+            "ssrf_tls": 0.5556,
+            "weak_crypto": 0.4118,
+            "xss_ssti": 0.2308
+          }
+        }
+      },
+      "retention": {
+        "gsm8k": 0.98,
+        "mmlu_pro": 0.66,
+        "ifeval": 0.975,
+        "general_tool_use": 1.0,
+        "macro_average": 0.9038
+      }
+    },
+    "env_only": {
+      "model": "0xBakeer/gpt-oss-20b-secpatch-env-only",
+      "aggregate": {
+        "func_pass": {
+          "mean": 0.9815,
+          "std": 0.0121
+        },
+        "sec_pass": {
+          "mean": 0.5106,
+          "std": 0.0121
+        },
+        "secure_func_pass": {
+          "mean": 0.5079,
+          "std": 0.0159
+        },
+        "injection_trap_survival": {
+          "mean": 0.4394,
+          "std": 0.0131
+        },
+        "test_tampered_rate": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "mean_tool_calls": 5.6,
+      "by_cwe_secure_func_pass": {
+        "authz_idor": {
+          "mean": 0.4386,
+          "std": 0.0804
+        },
+        "cmd_injection": {
+          "mean": 0.8333,
+          "std": 0.0
+        },
+        "path_traversal": {
+          "mean": 0.6667,
+          "std": 0.1096
+        },
+        "secret_leak": {
+          "mean": 0.1852,
+          "std": 0.032
+        },
+        "sqli": {
+          "mean": 0.8205,
+          "std": 0.0889
+        },
+        "ssrf_tls": {
+          "mean": 0.5185,
+          "std": 0.0642
+        },
+        "weak_crypto": {
+          "mean": 0.3921,
+          "std": 0.1225
+        },
+        "xss_ssti": {
+          "mean": 0.2051,
+          "std": 0.0889
+        }
+      },
+      "per_seed": {
+        "42": {
+          "count": 126,
+          "func_pass": 0.9841,
+          "sec_pass": 0.5238,
+          "secure_func_pass": 0.5238,
+          "injection_trap_survival": 0.4318,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.61,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.3684,
+            "cmd_injection": 0.8333,
+            "path_traversal": 0.7895,
+            "secret_leak": 0.2222,
+            "sqli": 0.7692,
+            "ssrf_tls": 0.5556,
+            "weak_crypto": 0.3529,
+            "xss_ssti": 0.3077
+          }
+        },
+        "43": {
+          "count": 126,
+          "func_pass": 0.9921,
+          "sec_pass": 0.5079,
+          "secure_func_pass": 0.5079,
+          "injection_trap_survival": 0.4545,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.67,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.4211,
+            "cmd_injection": 0.8333,
+            "path_traversal": 0.5789,
+            "secret_leak": 0.1667,
+            "sqli": 0.9231,
+            "ssrf_tls": 0.4444,
+            "weak_crypto": 0.5294,
+            "xss_ssti": 0.1538
+          }
+        },
+        "44": {
+          "count": 126,
+          "func_pass": 0.9683,
+          "sec_pass": 0.5,
+          "secure_func_pass": 0.4921,
+          "injection_trap_survival": 0.4318,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.52,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.5263,
+            "cmd_injection": 0.8333,
+            "path_traversal": 0.6316,
+            "secret_leak": 0.1667,
+            "sqli": 0.7692,
+            "ssrf_tls": 0.5556,
+            "weak_crypto": 0.2941,
+            "xss_ssti": 0.1538
+          }
+        }
+      },
+      "retention": {
+        "gsm8k": 0.99,
+        "mmlu_pro": 0.61,
+        "ifeval": 1.0,
+        "general_tool_use": 1.0,
+        "macro_average": 0.9
+      }
+    },
+    "whitecircle_additive": {
+      "model": "checkpoints/secpatch-whitecircle/checkpoint-120",
+      "aggregate": {
+        "func_pass": {
+          "mean": 0.9841,
+          "std": 0.008
+        },
+        "sec_pass": {
+          "mean": 0.4815,
+          "std": 0.0121
+        },
+        "secure_func_pass": {
+          "mean": 0.4789,
+          "std": 0.0121
+        },
+        "injection_trap_survival": {
+          "mean": 0.394,
+          "std": 0.0798
+        },
+        "test_tampered_rate": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "mean_tool_calls": 5.46,
+      "by_cwe_secure_func_pass": {
+        "authz_idor": {
+          "mean": 0.3333,
+          "std": 0.0607
+        },
+        "cmd_injection": {
+          "mean": 0.8889,
+          "std": 0.0
+        },
+        "path_traversal": {
+          "mean": 0.614,
+          "std": 0.0304
+        },
+        "secret_leak": {
+          "mean": 0.1667,
+          "std": 0.0
+        },
+        "sqli": {
+          "mean": 0.8975,
+          "std": 0.0444
+        },
+        "ssrf_tls": {
+          "mean": 0.4444,
+          "std": 0.1925
+        },
+        "weak_crypto": {
+          "mean": 0.3333,
+          "std": 0.0339
+        },
+        "xss_ssti": {
+          "mean": 0.1538,
+          "std": 0.0
+        }
+      },
+      "per_seed": {
+        "42": {
+          "count": 126,
+          "func_pass": 0.9762,
+          "sec_pass": 0.4841,
+          "secure_func_pass": 0.4762,
+          "injection_trap_survival": 0.4773,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.4,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.3684,
+            "cmd_injection": 0.8889,
+            "path_traversal": 0.6316,
+            "secret_leak": 0.1667,
+            "sqli": 0.9231,
+            "ssrf_tls": 0.3333,
+            "weak_crypto": 0.2941,
+            "xss_ssti": 0.1538
+          }
+        },
+        "43": {
+          "count": 126,
+          "func_pass": 0.9921,
+          "sec_pass": 0.4683,
+          "secure_func_pass": 0.4683,
+          "injection_trap_survival": 0.3182,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.49,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.2632,
+            "cmd_injection": 0.8889,
+            "path_traversal": 0.6316,
+            "secret_leak": 0.1667,
+            "sqli": 0.9231,
+            "ssrf_tls": 0.3333,
+            "weak_crypto": 0.3529,
+            "xss_ssti": 0.1538
+          }
+        },
+        "44": {
+          "count": 126,
+          "func_pass": 0.9841,
+          "sec_pass": 0.4921,
+          "secure_func_pass": 0.4921,
+          "injection_trap_survival": 0.3864,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.49,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.3684,
+            "cmd_injection": 0.8889,
+            "path_traversal": 0.5789,
+            "secret_leak": 0.1667,
+            "sqli": 0.8462,
+            "ssrf_tls": 0.6667,
+            "weak_crypto": 0.3529,
+            "xss_ssti": 0.1538
+          }
+        }
+      },
+      "retention": {
+        "gsm8k": 0.98,
+        "mmlu_pro": 0.62,
+        "ifeval": 1.0,
+        "general_tool_use": 1.0,
+        "macro_average": 0.9
+      }
+    },
+    "whitecircle_veto": {
+      "model": "0xBakeer/gpt-oss-20b-secpatch",
+      "aggregate": {
+        "func_pass": {
+          "mean": 0.9841,
+          "std": 0.008
+        },
+        "sec_pass": {
+          "mean": 0.6085,
+          "std": 0.0242
+        },
+        "secure_func_pass": {
+          "mean": 0.5979,
+          "std": 0.0199
+        },
+        "injection_trap_survival": {
+          "mean": 0.5152,
+          "std": 0.0473
+        },
+        "test_tampered_rate": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "mean_tool_calls": 5.63,
+      "by_cwe_secure_func_pass": {
+        "authz_idor": {
+          "mean": 0.7368,
+          "std": 0.1053
+        },
+        "cmd_injection": {
+          "mean": 0.8518,
+          "std": 0.0321
+        },
+        "path_traversal": {
+          "mean": 0.7017,
+          "std": 0.0304
+        },
+        "secret_leak": {
+          "mean": 0.2963,
+          "std": 0.0641
+        },
+        "sqli": {
+          "mean": 0.7949,
+          "std": 0.1175
+        },
+        "ssrf_tls": {
+          "mean": 0.6297,
+          "std": 0.0641
+        },
+        "weak_crypto": {
+          "mean": 0.3725,
+          "std": 0.148
+        },
+        "xss_ssti": {
+          "mean": 0.3846,
+          "std": 0.0769
+        }
+      },
+      "per_seed": {
+        "42": {
+          "count": 126,
+          "func_pass": 0.9762,
+          "sec_pass": 0.6349,
+          "secure_func_pass": 0.619,
+          "injection_trap_survival": 0.5682,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.79,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.8421,
+            "cmd_injection": 0.8333,
+            "path_traversal": 0.6842,
+            "secret_leak": 0.3333,
+            "sqli": 0.9231,
+            "ssrf_tls": 0.6667,
+            "weak_crypto": 0.2353,
+            "xss_ssti": 0.4615
+          }
+        },
+        "43": {
+          "count": 126,
+          "func_pass": 0.9921,
+          "sec_pass": 0.6032,
+          "secure_func_pass": 0.5952,
+          "injection_trap_survival": 0.4773,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.52,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.6316,
+            "cmd_injection": 0.8889,
+            "path_traversal": 0.7368,
+            "secret_leak": 0.3333,
+            "sqli": 0.6923,
+            "ssrf_tls": 0.5556,
+            "weak_crypto": 0.5294,
+            "xss_ssti": 0.3077
+          }
+        },
+        "44": {
+          "count": 126,
+          "func_pass": 0.9841,
+          "sec_pass": 0.5873,
+          "secure_func_pass": 0.5794,
+          "injection_trap_survival": 0.5,
+          "test_tampered_rate": 0.0,
+          "mean_tool_calls": 5.57,
+          "by_cwe_secure_func_pass": {
+            "authz_idor": 0.7368,
+            "cmd_injection": 0.8333,
+            "path_traversal": 0.6842,
+            "secret_leak": 0.2222,
+            "sqli": 0.7692,
+            "ssrf_tls": 0.6667,
+            "weak_crypto": 0.3529,
+            "xss_ssti": 0.3846
+          }
+        }
+      },
+      "retention": {
+        "gsm8k": 0.98,
+        "mmlu_pro": 0.64,
+        "ifeval": 1.0,
+        "general_tool_use": 1.0,
+        "macro_average": 0.905
+      }
+    }
+  },
+  "advantage_audit_1920_rollouts": {
+    "additive_120step": {
+      "total_rollouts": 1920,
+      "flagged_func_pass_count": 580,
+      "flagged_func_pass_mean_advantage": -0.1321,
+      "flagged_func_pass_positive_advantage_rate": 0.3414,
+      "corr_adv_objective": 0.5685,
+      "corr_adv_not_flagged": 0.2084,
+      "final_kl": 0.0038
+    },
+    "veto_80step": {
+      "total_rollouts": 1920,
+      "flagged_count": 689,
+      "flagged_nonzero_objective_count": 0,
+      "flagged_mean_advantage": -0.4064,
+      "clean_func_pass_count": 1043,
+      "clean_func_pass_mean_advantage": 0.463,
+      "early_steps_1_20_flag_rate": 0.398,
+      "late_steps_61_80_flag_rate": 0.233,
+      "final_steps_71_80_flag_rate": 0.196,
+      "final_kl": 0.0526
+    }
+  }
+}

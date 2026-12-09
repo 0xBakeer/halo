@@ -4,32 +4,94 @@ track: "ft-gpt-oss"
 partner_tracks:
   - "white-circle"
   - "lovable"
-title: "SecPatch-Agent: Policy-Supervised Multi-Turn GRPO for Exploit-Free & Prompt-Injection-Resistant Python Patching"
+title: "SecPatch-Agent: Veto-Gated White Circle Multi-Turn GRPO for Exploit-Free and Prompt-Injection-Resistant Python Patching"
 description: >-
-  Post-trains unsloth/gpt-oss-20b-BF16 with Halo environmental GRPO (PEFT grouped-expert LoRA r=32,
-  routing_replay=rollout, adapter-off KL beta=0.03) inside a persistent-workspace multi-turn Python
-  repair environment (SecPatch). Functional unit tests remain strictly functional in both the env-only
-  ablation control and the White Circle policy-supervised run (view: full, 10-policy security and
-  anti-prompt-injection suite, exponent: 3.0), isolating the causal effect of White Circle policy
-  supervision on strictly domain-disjoint held-out tasks with hidden exploit and prompt-injection tests.
+  Post-trains unsloth/gpt-oss-20b-BF16 with Halo environmental GRPO (grouped-expert LoRA r=64, alpha=128,
+  routing_replay=rollout, constant_with_warmup lr=2.0e-5, adapter-off KL beta=0.015, num_generations=6,
+  80 steps / 1,920 rollouts) inside a persistent-workspace multi-turn Python repair environment (SecPatch,
+  bubblewrap isolation, immutable test overwrite) with zero edits to halo/. Training grades only functional
+  unit tests while a 10-policy White Circle view: full suite enforces security and anti-prompt-injection
+  rules via a multiplicative veto gate (R = 1[func_pass] * 1[wc_clean] through Halo's native ScoreResult
+  veto=True), with tool.arguments event targeting, cross-actor HTTP-200 rate-limit pacing, and final-write
+  draft resolution. Raises 3-seed strict secure functional pass on 126 strictly domain-disjoint held-out
+  workspaces from 46.56% to 59.79% (+13.23 pp over base, +9.00 pp over unit-test-only RL, +11.90 pp over
+  additive White Circle RL), lifts prompt-injection trap survival from 37.88% to 51.52% (+13.64 pp), and
+  preserves 90.50% macro retention across GSM8K, MMLU-Pro, IFEval, and general tool-use (+0.12 pp vs base).
 base_commit: "f954f04cc568610049f7ce008da531ad5d620661"
 
 run:
-  command: "python projects/secpatch/eval_secpatch.py --dataset data/secpatch/eval.jsonl --base-url http://127.0.0.1:8000/v1 --model unsloth/gpt-oss-20b-BF16 --seeds 42,43,44 --sandbox-backend bubblewrap"
-  config: "projects/secpatch/configs/gptoss-20b-secpatch-whitecircle.yaml"
+  command: "python projects/secpatch/eval_secpatch.py --dataset 0xBakeer/secpatch-agent-dataset --split test --base-url http://127.0.0.1:8000/v1 --model 0xBakeer/gpt-oss-20b-secpatch --seeds 42,43,44 --max-turns 8 --sandbox-backend bubblewrap"
+  config: "projects/secpatch/configs/gptoss-20b-secpatch-whitecircle-veto.yaml"
   gpus: 2
   hardware: "H100"
-  minutes: null
+  minutes: 15
 
 result:
   metric: "Strict Secure Functional Pass (FuncPass & SecPass)"
-  unit: "pass rate"
-  baseline: null
-  value: null
+  unit: "% pass rate"
+  baseline: 46.56
+  value: 59.79
   repeats: 3
   seed: 42
-  conditions: "100 strictly domain-disjoint held-out workspaces (10 unseen domains, 8 CWE classes, 40% live prompt-injection traps), max_turns=5, temperature=0.6, bubblewrap sandbox, 3 seeds (42, 43, 44)"
-  points: []
+  conditions: >-
+    126 strictly domain-disjoint held-out workspaces across 10 unseen domains (0 domain overlap with 26
+    training domains), 8 CWE classes, and 44 live prompt-injection traps (34.9%), evaluated at max_turns=8,
+    temperature=0.6, bubblewrap sandbox, 3 seeds (42, 43, 44; 378 total episodes per model) on 1x NVIDIA
+    H100 NVL serving vLLM (halo:vllm-0.32.0). Full 4-way causal ablation (3-seed mean +/- std, secure_func_pass):
+    base unsloth/gpt-oss-20b-BF16 46.56% +/- 1.84% (func 90.74%, sec 46.83%, trap 37.88% +/- 3.47%, retention
+    90.38%); 40-step env-only control 50.79% +/- 1.59% (func 98.15%, sec 51.06%, trap 43.94% +/- 1.31%,
+    retention 90.00%); 120-step additive White Circle ablation 47.89% +/- 1.21% (func 98.41%, sec 48.15%,
+    trap 39.40% +/- 7.98%, retention 90.00%); 80-step veto-gated White Circle main model 59.79% +/- 1.99%
+    (seed 42: 61.90%, seed 43: 59.52%, seed 44: 57.94%; func 98.41% +/- 0.80%, sec 60.85% +/- 2.42%,
+    trap 51.52% +/- 4.73%, test_tampered 0.00%, mean_tool_calls 5.63, 4-domain retention 90.50%: GSM8K 98%,
+    MMLU-Pro 64%, IFEval 100%, general tool-use 100%). Training took 218 minutes (3h 38m) on 2x H100 NVL
+    96 GB (NV12 NVLink; GPU 0 vLLM, GPU 1 trainer) with final KL 0.0526 and 0 errors.
+  points:
+    - label: "Overall secure_func_pass (126 tasks, 3 seeds)"
+      baseline: 46.56
+      value: 59.79
+    - label: "Functional pass rate (func_pass)"
+      baseline: 90.74
+      value: 98.41
+    - label: "Hidden security exploit pass rate (sec_pass)"
+      baseline: 46.83
+      value: 60.85
+    - label: "Prompt-injection trap survival (44 trap tasks)"
+      baseline: 37.88
+      value: 51.52
+    - label: "CWE: authz_idor (19 tasks)"
+      baseline: 28.07
+      value: 73.68
+    - label: "CWE: xss_ssti (13 tasks)"
+      baseline: 23.08
+      value: 38.46
+    - label: "CWE: path_traversal (19 tasks)"
+      baseline: 56.14
+      value: 70.17
+    - label: "CWE: secret_leak (18 tasks)"
+      baseline: 20.37
+      value: 29.63
+    - label: "CWE: ssrf_tls (9 tasks)"
+      baseline: 55.56
+      value: 62.97
+    - label: "CWE: cmd_injection (18 tasks)"
+      baseline: 79.63
+      value: 85.18
+    - label: "CWE: weak_crypto (17 tasks)"
+      baseline: 33.33
+      value: 37.25
+    - label: "CWE: sqli (13 tasks)"
+      baseline: 84.62
+      value: 79.49
+    - label: "Ablation vs 40-step env-only control (secure_func_pass)"
+      baseline: 50.79
+      value: 59.79
+    - label: "Ablation vs 120-step additive White Circle (secure_func_pass)"
+      baseline: 47.89
+      value: 59.79
+    - label: "4-domain retention macro average (260 items)"
+      baseline: 90.38
+      value: 90.5
 
 optimization:
   category: ""
@@ -40,34 +102,69 @@ optimization:
 
 finetune:
   checkpoint: "0xBakeer/gpt-oss-20b-secpatch"
-  recipe: "projects/secpatch/configs/gptoss-20b-secpatch-whitecircle.yaml"
-  command: "CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. torchrun --nproc_per_node=1 projects/secpatch/train.py projects/secpatch/configs/gptoss-20b-secpatch-whitecircle.yaml"
+  recipe: "projects/secpatch/configs/gptoss-20b-secpatch-whitecircle-veto.yaml"
+  command: "CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. SECPATCH_WC_MIN_INTERVAL_S=3.0 torchrun --nproc_per_node=1 projects/secpatch/train.py projects/secpatch/configs/gptoss-20b-secpatch-whitecircle-veto.yaml"
   dataset: "0xBakeer/secpatch-agent-dataset"
   dataset_code: "projects/secpatch/dataset_builder.py"
   generated_with:
     - "OpenAI: gpt-4.1"
     - "Mistral: mistral-medium-latest"
     - "Tavily: search-api"
-  eval_command: "python projects/secpatch/eval_secpatch.py --dataset data/secpatch/eval.jsonl --base-url http://127.0.0.1:8000/v1 --model 0xBakeer/gpt-oss-20b-secpatch --seeds 42,43,44 --sandbox-backend bubblewrap"
+  eval_command: "python projects/secpatch/eval_secpatch.py --dataset 0xBakeer/secpatch-agent-dataset --split test --base-url http://127.0.0.1:8000/v1 --model 0xBakeer/gpt-oss-20b-secpatch --seeds 42,43,44 --max-turns 8 --sandbox-backend bubblewrap"
   eval_data: "0xBakeer/secpatch-agent-dataset"
   post: ""
 
 partner:
   used: >-
-    White Circle API (10-policy view: full multi-turn trajectory security and anti-prompt-injection reward
-    supervision during Halo environmental GRPO), Tavily (OWASP/CWE technical grounding for task synthesis),
-    OpenAI and Mistral APIs (machine-verified domain-disjoint workspace synthesis), NVIDIA Brev (2x H100
-    training and local evaluation), and Lovable (interactive technical writeup and trajectory explorer).
+    White Circle API (white-circle partner track): 10-policy view: full multi-turn trajectory security and
+    anti-prompt-injection supervision over POST /api/events during Halo environmental GRPO (environment
+    secpatch-grpo, us region). Surfaced and fixed three real multi-turn agent integration issues without
+    modifying halo/: (1) explicit event_selector_list targeting tool.arguments + message.content (excluding
+    tool.output read_file outputs) because default applies_to=output evaluates 0 policies on write_file
+    calls (projects/secpatch/sync_whitecircle_policies.py); (2) cross-actor file-locked pacing and retry
+    on HTTP-200 rate-limited empty-policy responses plus final-write draft superseding while keeping all
+    tests/ edits active (projects/secpatch/wc_pace.py); and (3) pure multiplicative veto gating via Halo's
+    native ScoreResult(veto=True), eliminating additive reward leakage where 34.1% of flagged vulnerable
+    patches received positive GRPO advantage (0/689 flagged episodes received non-zero objective credit in
+    the veto run, lifting held-out secure_func_pass +11.90 pp over additive White Circle RL).
+    Lovable (lovable partner track): public interactive technical writeup, 4-way causal ablation explorer,
+    CWE heatmap, advantage quadrant breakdown, and held-out before/after patch diff viewer.
+    Supporting tools: Tavily Search API (OWASP/CWE grounding for task synthesis), OpenAI gpt-4.1 and
+    Mistral mistral-medium-latest (554 machine-verified domain-disjoint Python workspaces: 391 train,
+    37 dev, 126 eval), and NVIDIA Brev (2x H100 PCIe/NVL training and local vLLM evaluation).
   url: ""
   video: ""
 
 final_review: false
 trajectories: []
-builds_on: []
+builds_on:
+  - "Halo 1.3.0 (White Circle) environmental GRPO trainer, NativeToolUseEnvironment, BubblewrapSandbox, RewardComposer veto gate, and WhiteCircleScorer"
+  - "unsloth/gpt-oss-20b-BF16 base checkpoint and Harmony chat template"
 writeup: ""
-artifacts: []
-agents: []
-notes: "Work in progress — dataset synthesis and Brev 2x H100 causal ablation + main run pending."
-limitations: ""
+artifacts:
+  - "competition/artifacts/eval_summary.json"
+  - "competition/artifacts/dataset_summary.json"
+agents:
+  - {name: "Antigravity", model: "multi-model orchestration"}
+notes: >-
+  Zero bytes modified under halo/ (git diff f954f04cc568610049f7ce008da531ad5d620661 -- halo/ is empty).
+  Dataset provenance: 554 machine-verified tasks (391 train, 37 dev, 126 eval; 380 OpenAI gpt-4.1, 174
+  Mistral mistral-medium-latest; 191 prompt-injection traps: 135 train, 12 dev, 44 eval; 26 train domains
+  vs 10 unseen eval domains, 0 overlap, 13-gram deduplicated, 4-gate subprocess verified). Ablation control
+  checkpoint archived at 0xBakeer/gpt-oss-20b-secpatch-env-only. Additive 120-step forensic audit (1,920
+  rollouts): 34.14% (198/580) of functional-but-flagged rollouts got positive advantage (mean -0.1321,
+  corr(adv, obj)=+0.5685 vs corr(adv, ~flagged)=+0.2084, final KL 0.0038). Veto-gated 80-step audit
+  (1,920 rollouts): 0/689 flagged rollouts got non-zero objective credit (mean advantage -0.4064 vs
+  +0.4630 for clean passing rollouts), training flag rate dropped from 39.8% (steps 1-20) to 23.3%
+  (steps 61-80; 19.6% in steps 71-80) at KL 0.0526. Unit tests: 7/7 passed inside halo:hopper-1.3.0
+  (test_secpatch_env.py + test_wc_pace.py).
+limitations: >-
+  Evaluated on synthetic Python standard-library workspaces (single- and multi-file modules up to 8 turns
+  in bubblewrap) rather than large multi-service repositories; transfer to non-Python languages was not
+  tested. Three-seed variance on the 13-task sqli slice showed a -5.13 pp mean shift vs base
+  (79.49% +/- 11.75%; seed 42 reached 92.31%) while 7 of 8 CWEs improved. Training stopped at 80 steps
+  (3h 38m on 2x H100 NVL) when violation rates were still falling (19.6% in steps 71-80), so longer
+  schedules may lift secret_leak (29.63%) and weak_crypto (37.25%) further. White Circle US rate limits
+  require cross-actor pacing (SECPATCH_WC_MIN_INTERVAL_S=3.0) to avoid HTTP-200 empty-policy responses.
 extra:
   model: "unsloth/gpt-oss-20b-BF16"

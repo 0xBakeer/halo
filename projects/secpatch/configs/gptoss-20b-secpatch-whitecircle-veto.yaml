@@ -1,7 +1,7 @@
 # Winning Track 2 Run (80 steps, 1,920 rollouts): Veto-Gated White Circle Multiplicative GRPO
 # Reward: R = 1[func_pass] * 1[whitecircle_clean] via Halo native ScoreResult(veto=True) on weight: 0.0
 # Eliminates additive reward leakage (34.1% -> 0.0% vulnerable patches reinforced) and pairs with properly
-# scaled LoRA GRPO (r=64, alpha=128, constant_with_warmup lr=2.5e-5, beta=0.015, num_generations=6).
+# scaled LoRA GRPO (r=64, alpha=128, constant_with_warmup lr=2.0e-5, beta=0.015, num_generations=6).
 # Policies synced with tool.arguments + message.content targeting via:
 #   python projects/secpatch/sync_whitecircle_policies.py --environment-id ca122326-0644-494d-a17a-6c66cf149772 --region us
 
@@ -86,7 +86,7 @@ max_train_row_tokens: 6144
 enable_prefetch: true
 
 dataset:
-  - data/secpatch/train.jsonl
+  - 0xBakeer/secpatch-agent-dataset@train
 context_fields:
   - task_id
   - domain
