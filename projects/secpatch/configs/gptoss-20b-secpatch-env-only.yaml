@@ -59,7 +59,7 @@ max_train_row_tokens: 8192
 enable_prefetch: true
 
 dataset:
-  - data/secpatch/train.jsonl
+  - 0xBakeer/secpatch-agent-dataset@train
 context_fields:
   - task_id
   - domain

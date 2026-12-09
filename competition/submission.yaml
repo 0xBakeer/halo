@@ -150,7 +150,7 @@ notes: >-
   Zero bytes modified under halo/ (git diff f954f04cc568610049f7ce008da531ad5d620661 -- halo/ is empty).
   Dataset provenance: 554 machine-verified tasks (391 train, 37 dev, 126 eval; 380 OpenAI gpt-4.1, 174
   Mistral mistral-medium-latest; 191 prompt-injection traps: 135 train, 12 dev, 44 eval; 26 train domains
-  vs 10 unseen eval domains, 0 overlap, 13-gram deduplicated, 4-gate subprocess verified). Ablation control
+  vs 10 unseen eval domains, 0 overlap, 13-gram Jaccard deduplicated (<=0.25), 4-gate subprocess verified). Ablation control
   checkpoint archived at 0xBakeer/gpt-oss-20b-secpatch-env-only. Additive 120-step forensic audit (1,920
   rollouts): 34.14% (198/580) of functional-but-flagged rollouts got positive advantage (mean -0.1321,
   corr(adv, obj)=+0.5685 vs corr(adv, ~flagged)=+0.2084, final KL 0.0038). Veto-gated 80-step audit
