@@ -136,7 +136,8 @@ partner:
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 final_review: false
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/0xBakeer/halo-competition-trajectories"
 builds_on:
   - "Dao & Gu (2024), Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality (Mamba-2 SSD chunked dual formulation, arXiv:2405.21060)"
   - "Halo 1.3.0 (White Circle) Nemotron-H family patches, Elastic DeepEP dispatcher, FSDP2 wrapper, AdamWBF16 optimizer, and Liger-Kernel integration"
