@@ -136,7 +136,8 @@ partner:
   video: ""
 
 final_review: false
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/0xBakeer/halo-competition-trajectories"
 builds_on:
   - "Halo 1.3.0 (White Circle) environmental GRPO trainer, NativeToolUseEnvironment, BubblewrapSandbox, RewardComposer veto gate, and WhiteCircleScorer"
   - "unsloth/gpt-oss-20b-BF16 base checkpoint and Harmony chat template"
