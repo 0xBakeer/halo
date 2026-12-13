@@ -108,7 +108,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "It trains on the data of the recipe it derives from, which FineWeb's raw text cannot replace."
-  post: ""
+  post: "https://x.com/0xBakeer/status/2132155239935471900"
 
 # ------------------------------------------------------------------------------------------------------------
 # 5. Post-training tracks                                                                         (ft-* only)
@@ -129,19 +129,19 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "Modal: serverless 1x and 8x H200 containers with persistent Volume v2 for Triton kernel profiling/autotuning, initial 8192x1 reference sweeps, all 27 max-batch probes, and 10 of 11 points of the official 3-repeat sweep (~5.7 H200:8 hours, ~$228.72 in credits). Lovable: public interactive technical writeup and benchmark explorer covering the 8-phase ablation waterfall, 11-point speedup/VRAM heatmap, and kernel/overlap diagrams."
-  url: ""
+  url: "https://white-circle-speed-lab.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/0xBakeer/halo-competition-trajectories"
 builds_on:
   - "Dao & Gu (2024), Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality (Mamba-2 SSD chunked dual formulation, arXiv:2405.21060)"
   - "Halo 1.3.0 (White Circle) Nemotron-H family patches, Elastic DeepEP dispatcher, FSDP2 wrapper, AdamWBF16 optimizer, and Liger-Kernel integration"
-writeup: ""
+writeup: "https://white-circle-speed-lab.lovable.app"
 artifacts:
   - "competition/artifacts/result.json"
 agents:
